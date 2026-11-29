@@ -270,6 +270,8 @@ public class ProfileActivity extends AppCompatActivity {
         } else if (paymentsViewModel.isRegistered()) {
             applyStatusPill(R.string.registration_status_registered,
                     PILL_REGISTERED_BG, PILL_REGISTERED_TEXT);
+        } else if (paymentsViewModel.hasPendingPayment()) {
+            applyStatusPill(R.string.registration_status_pending, PILL_NEUTRAL_BG, PILL_NEUTRAL_TEXT);
         } else {
             applyStatusPill(R.string.registration_status_unregistered,
                     PILL_UNREGISTERED_BG, PILL_UNREGISTERED_TEXT);
@@ -292,6 +294,8 @@ public class ProfileActivity extends AppCompatActivity {
             labelRes = R.string.registration_status_checking;
         } else if (paymentsViewModel.isRegistered()) {
             labelRes = R.string.registration_status_registered;
+        } else if (paymentsViewModel.hasPendingPayment()) {
+            labelRes = R.string.registration_status_pending;
         } else {
             labelRes = R.string.registration_status_unregistered;
         }

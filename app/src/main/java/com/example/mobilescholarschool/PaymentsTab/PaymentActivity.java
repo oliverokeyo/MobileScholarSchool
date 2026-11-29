@@ -66,21 +66,21 @@ public class PaymentActivity extends AppCompatActivity {
     // Placeholder stored until Daraja tells us the real CheckoutRequestID.
     private static final String CHECKOUT_AWAITING = "awaiting";
 
-    // Daraja ResultCodes (the real callback and the Query endpoint use these same numbers).
-    private static final int RESULT_SUCCESS = 0;
-    private static final int RESULT_CANCELLED_BY_USER = 1032;
-    private static final int RESULT_TIMEOUT = 1037;
-    private static final int RESULT_COULD_NOT_START = -1;   // ours: the push never left the phone
+    // Must match the limit the payment server enforces.
+    private static final long MAX_AMOUNT = 250_000;
 
-    // How we ask Daraja "has the customer answered yet?"
-    private static final long POLL_INTERVAL_MS = 5_000;     // asking too early just says "processing"
-    private static final long POLL_TIMEOUT_MS = 90_000;     // the prompt on the phone expires too
+    // How long this screen keeps nudging the server ("any news from Daraja?"). The Firestore
+    // listener is what actually updates the screen; this only helps a late callback along.
+    private static final long QUERY_INTERVAL_MS = 8_000;
+    private static final long QUERY_WINDOW_MS = 120_000;
 
     // Shown on the customer's M-PESA statement. Daraja allows 13 characters at most.
     private static final String TRANSACTION_DESC = "School fees";
 
     // Button text while waiting. Move into strings.xml when you next tidy up.
     private static final String LABEL_WAITING = "Waiting for M-PESA...";
+    private static final String LABEL_PENDING_TOAST =
+            "Still waiting for M-PESA to confirm. Your status will update by itself.";
 
     // The three looks of the registration chip (background, text).
     private static final int CHIP_NEUTRAL_BG = 0xFFECEFF1;        // checking: calm grey
@@ -121,6 +121,9 @@ public class PaymentActivity extends AppCompatActivity {
     // Our live "subscription" to one payment document. Must be removed when we are done,
     // or it keeps running (and billing reads) in the background.
     private ListenerRegistration paymentListener;
+
+    // The payment this screen is waiting on. An older polling loop stops when this changes.
+    private volatile String activePaymentId;
 
     // ONE background thread for all Daraja calls. Network calls on the main thread freeze
     // the screen (and Android throws NetworkOnMainThreadException), so they all go here.
@@ -258,6 +261,9 @@ public class PaymentActivity extends AppCompatActivity {
         } else if (paymentsViewModel.isRegistered()) {
             applyStatusChip(R.string.registration_status_registered,
                     CHIP_REGISTERED_BG, CHIP_REGISTERED_TEXT);
+        } else if (paymentsViewModel.hasPendingPayment()) {
+            applyStatusChip(R.string.registration_status_pending,
+                    CHIP_NEUTRAL_BG, CHIP_NEUTRAL_TEXT);
         } else {
             applyStatusChip(R.string.registration_status_unregistered,
                     CHIP_UNREGISTERED_BG, CHIP_UNREGISTERED_TEXT);
@@ -384,7 +390,7 @@ public class PaymentActivity extends AppCompatActivity {
             return;
         }
         if (!MpesaConfig.isConfigured()) {
-            Toast.makeText(this, "Add your Daraja sandbox keys to MpesaConfig.java first.",
+            Toast.makeText(this, "Set SERVER_BASE_URL in MpesaConfig.java to your payment server first.",
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -398,26 +404,18 @@ public class PaymentActivity extends AppCompatActivity {
     }
 
     // ------------------------------------------------------------------
-    // Daraja STK push (SANDBOX, called straight from the app)
+    // STK push (Daraja SANDBOX, driven by the Java payment server)
     //
-    //   1. write payments/{id} as 'pending'        (record the INTENT before touching money)
-    //   2. background thread: token -> STK push    (the prompt appears on the phone)
-    //   3. attach the CheckoutRequestID to the document
-    //   4. background thread: ask Daraja every 5s  (our substitute for the callback)
-    //   5. write the final result                  (the listener below shows it to the student)
-    //
-    // Production differs in ONE way: a server owns steps 2-5 and Safaricom's callback replaces
-    // step 4. The document and the listener stay exactly the same.
-    //
-    // LESSON: OnlineOnlyGuard is a courtesy, not the lock. A modified app can skip any check made
-    // on the phone. For real money, the backend must verify the caller's Firebase ID token, take
-    // the student's uid from that token (never from this screen), and enforce the amount and phone
-    // rules itself.
+    //   1. app writes payments/{id} as 'pending'      (record the INTENT; rules force 'pending')
+    //   2. app sends the id + Firebase ID token to the Java server
+    //   3. server validates, calls Daraja, stores CheckoutRequestID on the document
+    //   4. Daraja calls the SERVER's callback; the server verifies ResultCode 0, then updates
+    //      payments/{id} AND users/{uid}.registrationStatus in one transaction
+    //   5. this screen only LISTENS to Firestore (below). It never declares success itself.
     // ------------------------------------------------------------------
 
-    /** Step 1: record the intent, then start the call to Daraja. Runs only AFTER the guard approved. */
+    /** Step 1: record the intent, then ask the server to start the push. */
     private void startStkPush() {
-        // The guard can call back after a delay, so a double tap may have started one already.
         if (paymentInFlight) {
             return;
         }
@@ -433,10 +431,10 @@ public class PaymentActivity extends AppCompatActivity {
 
         setPaymentInFlight(true);
 
-        // document() with no argument asks Firestore for a fresh, unique id (no write yet).
         DocumentReference paymentRef = FirebaseFirestore.getInstance()
                 .collection(COLLECTION_PAYMENTS)
                 .document();
+        activePaymentId = paymentRef.getId();
 
         Map<String, Object> payment = new HashMap<>();
         payment.put("studentUid", user.getUid());
@@ -450,8 +448,9 @@ public class PaymentActivity extends AppCompatActivity {
 
         paymentRef.set(payment)
                 .addOnSuccessListener(this, unused -> {
+                    Log.d(TAG, "Payment record created -> " + paymentRef.getId() + " (pending)");
                     listenForResult(paymentRef);
-                    callDaraja(paymentRef, phone, amount, studentNo);
+                    requestStkPush(user, paymentRef);
                 })
                 .addOnFailureListener(this, e -> {
                     Log.e(TAG, "Could not create payment", e);
@@ -462,116 +461,85 @@ public class PaymentActivity extends AppCompatActivity {
                 });
     }
 
-    /** Steps 2-4: everything that touches the network runs on the background thread. */
-    private void callDaraja(DocumentReference paymentRef, String phone, long amount, String studentNo) {
-        networkExecutor.execute(() -> {
-            String checkoutRequestId;
-            String token;
-            try {
-                token = DarajaClient.getAccessToken();
-                DarajaClient.StkPushResult push =
-                        DarajaClient.stkPush(token, phone, amount, studentNo, TRANSACTION_DESC);
-                checkoutRequestId = push.checkoutRequestId;
-
-                // Back on the main thread for anything that touches the screen or Firestore.
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
+    /** Step 2: get a fresh ID token, then talk to the server on the background thread. */
+    private void requestStkPush(FirebaseUser user, DocumentReference paymentRef) {
+        user.getIdToken(false)
+                .addOnSuccessListener(this, tokenResult -> {
+                    String idToken = tokenResult.getToken();
+                    if (idToken == null) {
+                        onServerUnreachable("Could not verify your sign-in.");
                         return;
                     }
-                    attachDarajaIds(paymentRef, push);
-                    // The same words the bell shows (R.string.toast_check_phone).
-                    Toast.makeText(this, R.string.toast_check_phone, Toast.LENGTH_LONG).show();
+                    networkExecutor.execute(() -> {
+                        PaymentServerClient.StartResult result =
+                                PaymentServerClient.startStkPush(idToken, paymentRef.getId());
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            if (result.accepted) {
+                                Toast.makeText(this, R.string.toast_check_phone, Toast.LENGTH_LONG).show();
+                            } else if (!result.closedByServer
+                                    && paymentRef.getId().equals(activePaymentId)
+                                    && paymentInFlight) {
+                                // No answer, or an error that left the document 'pending' (401, 403,
+                                // 409, 500...). Free the button and say why. Keep listening, because a
+                                // result can still arrive.
+                                setPaymentInFlight(false);
+                                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+                            }
+                            // else if closedByServer: the listener shows the reason.
+                        });
+                        // Also nudge after no answer: the server may have sent the prompt anyway.
+                        if (result.accepted || !result.reachedServer) {
+                            nudgeServerUntilResolved(idToken, paymentRef.getId());
+                        }
+                    });
+                })
+                .addOnFailureListener(this, e -> {
+                    Log.e(TAG, "Could not get an ID token", e);
+                    onServerUnreachable("Could not verify your sign-in.");
                 });
-            } catch (Exception e) {
-                // Covers: no network, bad keys, Daraja refusing the request, unreadable answer.
-                Log.e(TAG, "STK push failed", e);
-                String reason = e.getMessage() != null ? e.getMessage() : "Could not reach M-PESA.";
-                runOnUiThread(() -> recordResult(paymentRef, PaymentRecord.STATUS_FAILED,
-                        RESULT_COULD_NOT_START, reason));
-                return;
-            }
-
-            pollForResult(paymentRef, token, checkoutRequestId);
-        });
     }
 
-    /** Step 3: remember which Daraja transaction this document belongs to. */
-    private void attachDarajaIds(DocumentReference paymentRef, DarajaClient.StkPushResult push) {
-        paymentRef.update(
-                        "checkoutRequestId", push.checkoutRequestId,
-                        "merchantRequestId", push.merchantRequestId)
-                .addOnFailureListener(this, e ->
-                        Log.e(TAG, "Could not save the Daraja ids", e));
+    private void onServerUnreachable(String message) {
+        stopListeningForResult();
+        setPaymentInFlight(false);
+        Toast.makeText(this, message == null ? "Could not reach the payment server." : message,
+                Toast.LENGTH_LONG).show();
     }
 
     /**
-     * Step 4: runs on the BACKGROUND thread. Asks Daraja how it went until the customer has
-     * answered or we run out of patience. This loop is what the callback would replace.
+     * BACKGROUND thread. If Daraja's callback is late, ask the server to check with Daraja.
+     * The server decides; this loop never writes anything and never decides success.
+     * If the window ends and it is still pending, the payment stays pending: the Firestore
+     * listener (and the server's own sweep) will deliver the result whenever it arrives.
      */
-    private void pollForResult(DocumentReference paymentRef, String token, String checkoutRequestId) {
-        long deadline = System.currentTimeMillis() + POLL_TIMEOUT_MS;
-
-        while (screenAlive && System.currentTimeMillis() < deadline) {
+    private void nudgeServerUntilResolved(String idToken, String paymentId) {
+        long deadline = System.currentTimeMillis() + QUERY_WINDOW_MS;
+        while (screenAlive && paymentId.equals(activePaymentId)
+                && System.currentTimeMillis() < deadline) {
             try {
-                Thread.sleep(POLL_INTERVAL_MS);
+                Thread.sleep(QUERY_INTERVAL_MS);
             } catch (InterruptedException e) {
-                // The screen closed (shutdownNow). Stop quietly.
                 Thread.currentThread().interrupt();
                 return;
             }
-
-            try {
-                DarajaClient.StkQueryResult answer = DarajaClient.stkQuery(token, checkoutRequestId);
-                if (!answer.stillProcessing) {
-                    int code = answer.resultCode;
-                    String desc = answer.resultDesc;
-                    runOnUiThread(() -> recordResult(paymentRef, statusForCode(code), code, desc));
-                    return;
-                }
-            } catch (Exception e) {
-                // One failed check (a blip in the network) is not the end: try again next round.
-                Log.w(TAG, "Status check failed, will retry", e);
+            PaymentServerClient.QueryResult answer = PaymentServerClient.query(idToken, paymentId);
+            if (answer.isFinal()) {
+                return;   // the Firestore listener shows the result
             }
         }
-
         if (screenAlive) {
-            runOnUiThread(() -> recordResult(paymentRef, PaymentRecord.STATUS_FAILED, RESULT_TIMEOUT,
-                    "No response from the phone in time."));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !paymentInFlight
+                        || !paymentId.equals(activePaymentId)) {
+                    return;
+                }
+                setPaymentInFlight(false);   // free the button; the payment stays pending, listener stays on
+                Toast.makeText(this, LABEL_PENDING_TOAST, Toast.LENGTH_LONG).show();
+            });
         }
-        // If the screen closed, the document stays 'pending'. A server callback fixes that
-        // properly, because it keeps listening even when the app is closed.
-    }
-
-    /** Daraja's number to our status word. */
-    private String statusForCode(int resultCode) {
-        if (resultCode == RESULT_SUCCESS) {
-            return PaymentRecord.STATUS_SUCCESS;
-        }
-        if (resultCode == RESULT_CANCELLED_BY_USER) {
-            return PaymentRecord.STATUS_CANCELLED;
-        }
-        return PaymentRecord.STATUS_FAILED;   // 1 (insufficient balance), 1037 (timeout), anything else
-    }
-
-    /** Step 5: write the final result. The listener below reacts when the server accepts it. */
-    private void recordResult(DocumentReference paymentRef, String status, int resultCode,
-                              String resultDesc) {
-        Map<String, Object> result = new HashMap<>();
-        result.put("status", status);
-        result.put("resultCode", resultCode);
-        result.put("resultDesc", resultDesc);
-        result.put("updatedAt", FieldValue.serverTimestamp());
-        // No receipt here: the Query endpoint does not return one. A callback would.
-
-        paymentRef.update(result)
-                .addOnFailureListener(this, e -> {
-                    Log.e(TAG, "Could not record the result", e);
-                    stopListeningForResult();
-                    setPaymentInFlight(false);
-                    Toast.makeText(this,
-                            "Could not save the result. Is settings/payments set to 'sandbox'?",
-                            Toast.LENGTH_LONG).show();
-                });
     }
 
     /**
@@ -581,8 +549,10 @@ public class PaymentActivity extends AppCompatActivity {
     private void listenForResult(DocumentReference paymentRef) {
         stopListeningForResult();   // never keep two listeners running
 
-        // Passing "this" ties the listener to the screen's lifecycle as a safety net.
-        paymentListener = paymentRef.addSnapshotListener(this, (snapshot, error) -> {
+        // Do NOT pass "this" here: Firestore would remove the listener at onStop (for example when
+        // the screen is covered or the student switches apps) and never re-attach it. We remove it
+        // ourselves, after a final result or in onDestroy.
+        paymentListener = paymentRef.addSnapshotListener((snapshot, error) -> {
             if (error != null) {
                 Log.e(TAG, "Payment listener failed", error);
                 return;
@@ -597,6 +567,9 @@ public class PaymentActivity extends AppCompatActivity {
                 return;
             }
             if (PaymentRecord.STATUS_PENDING.equals(snapshot.getString("status"))) {
+                return;
+            }
+            if (isFinishing() || isDestroyed()) {
                 return;
             }
             // A final status has arrived: stop listening, free the button, tell the student.
@@ -641,8 +614,8 @@ public class PaymentActivity extends AppCompatActivity {
                 .setPositiveButton(android.R.string.ok, null)
                 .show();
 
-        // TODO (production): the SERVER, not the app, must update feeAccounts and the student's
-        //       registrationStatus AFTER Safaricom's callback reports ResultCode 0.
+        // The registration chip is NOT changed here. It follows users/{uid}.registrationStatus,
+        // which only the Java server writes after Daraja's callback reported ResultCode 0.
     }
 
     private void stopListeningForResult() {
@@ -723,6 +696,9 @@ public class PaymentActivity extends AppCompatActivity {
         }
         if (!isAtLeastOne(amount)) {
             return getString(R.string.error_amount_invalid);
+        }
+        if (Long.parseLong(amount) > MAX_AMOUNT) {
+            return "The most you can pay at once is KES 250,000.";
         }
         return null;
     }
