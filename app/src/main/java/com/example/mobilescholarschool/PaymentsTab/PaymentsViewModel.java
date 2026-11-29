@@ -29,6 +29,7 @@ import java.util.List;
 public class PaymentsViewModel extends ViewModel {
 
     private static final String TAG = "PaymentsViewModel";
+    private static final long PENDING_WINDOW_MS = 10 * 60 * 1000;   // same window as the bell
 
     /** Called on the main thread whenever anything here changes. */
     public interface Listener {
@@ -44,8 +45,12 @@ public class PaymentsViewModel extends ViewModel {
     private String activeUid;
     private boolean paymentsLoaded = false;
 
-    // From users/{uid}
+    // From users/{uid}. LIVE: the Java server writes registrationStatus there after Daraja's
+    // callback, and this listener delivers it to the screen the moment Firestore has it.
+    private ListenerRegistration profileRegistration;
+    private boolean profileLoaded = false;
     private boolean profileSaysRegistered = false;
+    private Date profilePaymentDate;
     private String fullName;
     private String registrationNo;
 
@@ -106,18 +111,36 @@ public class PaymentsViewModel extends ViewModel {
                     notifyChanged();
                 });
 
-        // One read: name, registration number, and the profile's own registration flag.
-        db.collection("users").document(uid).get()
-                .addOnSuccessListener(doc -> {
+        // LIVE read of users/{uid}: name, registration number and registrationStatus.
+        // Firestore keeps it in its offline cache, so the status survives closing the app.
+        profileRegistration = db.collection("users").document(uid)
+                .addSnapshotListener((doc, error) -> {
                     if (!uid.equals(activeUid)) {
-                        return;   // NEW: same protection for the one-off profile read
+                        return;   // a late answer for a student who is no longer active
+                    }
+                    if (error != null) {
+                        Log.e(TAG, "Could not load the profile", error);
+                        return;
+                    }
+                    if (doc == null) {
+                        return;
+                    }
+                    // Offline with nothing cached: we do not KNOW yet, so stay on "Checking...".
+                    if (!doc.exists() && doc.getMetadata().isFromCache()) {
+                        return;
                     }
                     fullName = doc.getString("fullName");
                     registrationNo = doc.getString("registrationNo");
-                    profileSaysRegistered = "registered".equalsIgnoreCase(doc.getString("registrationStatus"));
+                    String status = doc.getString("registrationStatus");
+                    profileSaysRegistered = "registered".equalsIgnoreCase(status);
+                    profilePaymentDate = doc.getDate("paymentDate");
+                    profileLoaded = true;
+                    Log.d(TAG, "Registration status from Firestore -> uid=" + uid
+                            + " registrationStatus=" + status
+                            + " paymentStatus=" + doc.getString("paymentStatus")
+                            + " fromCache=" + doc.getMetadata().isFromCache());
                     notifyChanged();
-                })
-                .addOnFailureListener(e -> Log.e(TAG, "Could not load the profile", e));
+                });
     }
 
     /** For a provisional (not yet created) account: there is no server data, so nothing to wait for. */
@@ -131,6 +154,7 @@ public class PaymentsViewModel extends ViewModel {
         started = true;
         activeUid = null;
         paymentsLoaded = true;
+        profileLoaded = true;   // a waiting sign-up: honestly unregistered
         notifyChanged();
     }
 
@@ -140,8 +164,14 @@ public class PaymentsViewModel extends ViewModel {
             paymentsRegistration.remove();
             paymentsRegistration = null;
         }
+        if (profileRegistration != null) {
+            profileRegistration.remove();
+            profileRegistration = null;
+        }
         payments.clear();
         paymentsLoaded = false;
+        profileLoaded = false;
+        profilePaymentDate = null;
         profileSaysRegistered = false;
         fullName = null;
         registrationNo = null;
@@ -155,6 +185,10 @@ public class PaymentsViewModel extends ViewModel {
         if (paymentsRegistration != null) {
             paymentsRegistration.remove();
             paymentsRegistration = null;
+        }
+        if (profileRegistration != null) {
+            profileRegistration.remove();
+            profileRegistration = null;
         }
         listeners.clear();
     }
@@ -195,16 +229,28 @@ public class PaymentsViewModel extends ViewModel {
     }
 
     /**
-     * Registered = the profile says so (set by the server side one day) OR at least one payment
-     * has been CONFIRMED successful by the server.
+     * Registered ONLY when users/{uid}.registrationStatus == "registered". Only the Java server can
+     * write that (after Daraja's callback, ResultCode 0), so the app can never talk itself into it.
      */
     public boolean isRegistered() {
-        return profileSaysRegistered || getSuccessCount() > 0;
+        return profileSaysRegistered;
     }
 
     /** True once we can honestly say Registered or Unregistered (never guess from missing data). */
     public boolean isRegistrationKnown() {
-        return isRegistered() || paymentsLoaded;
+        return profileLoaded;
+    }
+
+    /** True while a payment was started recently and the server has not yet confirmed a result. */
+    public boolean hasPendingPayment() {
+        long now = System.currentTimeMillis();
+        for (PaymentRecord payment : payments) {
+            if (PaymentRecord.STATUS_PENDING.equals(payment.status)
+                    && now - payment.createdAt.getTime() <= PENDING_WINDOW_MS) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int getSuccessCount() {
@@ -242,8 +288,10 @@ public class PaymentsViewModel extends ViewModel {
 
     /** When the student became registered, or null if we don't know. */
     public Date getRegisteredDate() {
+        // users/{uid}.paymentDate is overwritten by every later payment, so the FIRST success
+        // is the better answer. The profile date is only the fallback.
         PaymentRecord first = getFirstSuccess();
-        return first == null ? null : first.eventDate();
+        return first != null ? first.eventDate() : profilePaymentDate;
     }
 
     public String getFullName() {

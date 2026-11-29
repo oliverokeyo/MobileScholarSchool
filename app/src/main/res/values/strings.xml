@@ -132,6 +132,8 @@
     <string name="registration_status_registered">Registered</string>
     <string name="registration_status_unregistered">Unregistered</string>
     <string name="registration_status_checking">Checking…</string>
+    <!-- NEW: a payment was started and the server has not confirmed a result yet -->
+    <string name="registration_status_pending">Pending</string>
 
     <!-- NEW: payment messages. Toasts, result dialogs AND the notifications all read these same
          strings, so the bell always says what the screen said. -->

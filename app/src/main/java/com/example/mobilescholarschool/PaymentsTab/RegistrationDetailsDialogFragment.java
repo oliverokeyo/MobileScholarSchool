@@ -142,9 +142,12 @@ public class RegistrationDetailsDialogFragment extends DialogFragment
         if (viewModel.isRegistered()) {
             return getString(R.string.registration_status_registered);
         }
-        return getString(viewModel.isRegistrationKnown()
-                ? R.string.registration_status_unregistered
-                : R.string.registration_status_checking);
+        if (!viewModel.isRegistrationKnown()) {
+            return getString(R.string.registration_status_checking);
+        }
+        return getString(viewModel.hasPendingPayment()
+                ? R.string.registration_status_pending
+                : R.string.registration_status_unregistered);
     }
 
     private String dateText() {
@@ -184,7 +187,7 @@ public class RegistrationDetailsDialogFragment extends DialogFragment
         });
         printWebView = webView;
         // loadDataWithBaseURL (not loadData) so accents and symbols in names survive.
-        webView.loadDataWithBaseURL(null, buildHtml(), "text/HTML", "UTF-8", null);
+        webView.loadDataWithBaseURL(null, buildHtml(), "text/html", "UTF-8", null);
     }
 
     private void createPrintJob(WebView view) {

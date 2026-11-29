@@ -1,4 +1,3 @@
-
 # IntelliJ IDEA / Android Studio
 *.iml
 .idea/caches/
@@ -36,5 +35,28 @@ app/google-services.json
 # Android Studio settings inside app
 app/.idea/
 
-# M-Pesa configuration
-app/src/main/java/com/example/mobilescholarschool/PaymentsTab/MpesaConfig.java
+# ---------- PAYMENT SERVER (Maven) ----------
+payment-server/target/
+dependency-reduced-pom.xml
+
+# ---------- SECRETS ----------
+# Firebase service account keys (full access to your Firestore)
+*serviceAccount*.json
+*-firebase-adminsdk-*.json
+secrets/
+
+# Any file where you keep the Daraja key/secret/passkey or CALLBACK_SECRET
+run-server.ps1
+*.env
+.env*
+
+# Android signing keys
+*.jks
+*.keystore
+keystore.properties
+
+# ---------- NEW: OTHER BUILD / EDITOR FILES ----------
+*.apk
+*.aab
+*.hprof
+.vscode/
