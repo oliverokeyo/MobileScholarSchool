@@ -4,10 +4,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
-import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +36,17 @@ final class DarajaApi {
     private String cachedToken;
     private Instant tokenExpiry = Instant.EPOCH;
 
+    /** Fetches the OAuth token now so the first real payment does not pay for it. Never throws. */
+    void warmUp() {
+        long t0 = System.currentTimeMillis();
+        try {
+            token(true);
+            Log.i(TAG, "Warm-up: OAuth token ready in " + (System.currentTimeMillis() - t0) + " ms");
+        } catch (PaymentException e) {
+            Log.w(TAG, "Warm-up could not get a token: " + e.getMessage());
+        }
+    }
+
     // ---------------------------------------------------------------- OAuth
 
     private synchronized String token(boolean forceRefresh) throws PaymentException {
@@ -51,7 +60,7 @@ final class DarajaApi {
                 .timeout(Duration.ofSeconds(20))
                 .header("Authorization", "Basic " + basic)
                 .GET().build();
-        Http response = send(request, true);   // asking for a token twice is harmless
+        Http response = send(request, true);   // a GET: safe to retry
         JsonObject json = parse(response.body());
         // The body holds the token, so ONLY the status and expiry are logged.
         Log.i(TAG, "OAuth response -> HTTP " + response.code()
@@ -59,7 +68,7 @@ final class DarajaApi {
         if (response.code() != 200 || !json.has("access_token")) {
             throw new PaymentException(502, "Could not sign in to M-PESA sandbox (HTTP " + response.code() + ").");
         }
-        long seconds = json.has("expires_in") ? json.get("expires_in").getAsLong() : 3599;
+        long seconds = Long.parseLong(json.get("expires_in").getAsString());
         cachedToken = json.get("access_token").getAsString();
         tokenExpiry = Instant.now().plusSeconds(Math.max(seconds - 60, 30));
         return cachedToken;
@@ -87,9 +96,11 @@ final class DarajaApi {
         Log.i(TAG, "STK push request -> phone=" + Log.maskPhone(phone) + " amount=" + amount
                 + " shortcode=" + Config.SHORTCODE + " ref=" + truncate(accountReference, 12));
 
-        // false: NEVER blindly repeat a push, or the customer can get two prompts and pay twice.
+        long t0 = System.currentTimeMillis();
+        // NOT idempotent: a blind retry could send the customer TWO prompts.
         Http response = authorizedPost("/mpesa/stkpush/v1/processrequest", body.toString(), false);
-        Log.i(TAG, "STK push response -> HTTP " + response.code() + " " + response.body());
+        Log.i(TAG, "STK push response -> HTTP " + response.code() + " in "
+                + (System.currentTimeMillis() - t0) + " ms: " + response.body());
 
         JsonObject json = parse(response.body());
         if (response.code() == 200 && "0".equals(str(json, "ResponseCode"))) {
@@ -134,43 +145,41 @@ final class DarajaApi {
         return Base64.getEncoder().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** POST with the bearer token; refreshes the token once on 401. */
-    private Http authorizedPost(String path, String json, boolean safeToRepeat) throws PaymentException {
-        Http response = post(path, json, token(false), safeToRepeat);
+    /** POST with the bearer token; refreshes the token once on 401; retries once on a network blip. */
+    private Http authorizedPost(String path, String json, boolean idempotent) throws PaymentException {
+        Http response = post(path, json, token(false), idempotent);
         if (response.code() == 401) {
-            response = post(path, json, token(true), safeToRepeat);
+            response = post(path, json, token(true), idempotent);
         }
         return response;
     }
 
-    private Http post(String path, String json, String bearer, boolean safeToRepeat)
-            throws PaymentException {
+    private Http post(String path, String json, String bearer, boolean idempotent) throws PaymentException {
         HttpRequest request = HttpRequest.newBuilder(URI.create(Config.DARAJA_BASE_URL + path))
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + bearer)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json)).build();
-        return send(request, safeToRepeat);
+        return send(request, idempotent);
     }
 
-    /**
-     * Retries once. A request that is not safe to repeat is retried only if we never connected.
-     */
-    private Http send(HttpRequest request, boolean safeToRepeat) throws PaymentException {
+    private Http send(HttpRequest request, boolean idempotent) throws PaymentException {
         for (int attempt = 1; ; attempt++) {
             try {
                 HttpResponse<String> r = http.send(request, HttpResponse.BodyHandlers.ofString());
                 return new Http(r.statusCode(), r.body() == null ? "" : r.body());
             } catch (IOException e) {
-                boolean neverSent = e instanceof ConnectException || e instanceof HttpConnectTimeoutException;
-                if (attempt >= 2 || (!safeToRepeat && !neverSent)) {
-                    throw new PaymentException(502, "Could not reach M-PESA sandbox: "
-                            + e.getClass().getSimpleName(), !neverSent);
+                // Retry only when the request certainly did NOT reach Daraja (could not connect),
+                // or when repeating it is harmless (GET / query). Never blindly repeat a push.
+                boolean notSent = e instanceof java.net.ConnectException
+                        || e instanceof java.net.http.HttpConnectTimeoutException;
+                if (attempt >= 2 || !(idempotent || notSent)) {
+                    throw new PaymentException(502, "Could not reach M-PESA sandbox: " + e.getClass().getSimpleName());
                 }
                 Log.w(TAG, "Network error talking to Daraja, retrying once: " + e);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new PaymentException(503, "Interrupted", true);
+                throw new PaymentException(503, "Interrupted");
             }
         }
     }

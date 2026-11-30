@@ -18,7 +18,6 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutionException;
 
@@ -43,12 +42,6 @@ final class PaymentService {
     private static final long AWAITING_STALE_MS = 3 * 60_000;   // push never left the server
     private static final long RECONCILE_AFTER_MS = 60_000;      // give the callback a minute first
 
-    /**
-     * Query result codes we trust as FINAL. Anything else (for example 4999, "still under
-     * processing") leaves the payment pending, so we wait for the callback or ask again.
-     */
-    private static final Set<Integer> FINAL_QUERY_CODES = Set.of(0, 1, 1001, 1019, 1025, 1032, 1037, 2001);
-
     /** What Daraja (callback or query) told us. amount/receipt/phone are null when unknown. */
     record DarajaResult(String checkoutRequestId, String merchantRequestId, int resultCode,
                         String resultDesc, Long amount, String receipt, String phone,
@@ -70,8 +63,10 @@ final class PaymentService {
 
     /** @param uid taken from the verified Firebase ID token, NEVER from the request body */
     JsonObject startStkPush(String uid, String paymentId) throws PaymentException {
+        long t0 = System.currentTimeMillis();
         DocumentReference ref = db.collection("payments").document(paymentId);
         Claim claim = claim(ref, uid);
+        long tClaim = System.currentTimeMillis() - t0;
 
         JsonObject out = new JsonObject();
         if (claim.alreadyStarted) {   // double tap / retry: answer the same, send nothing new
@@ -83,20 +78,16 @@ final class PaymentService {
         }
 
         DarajaApi.StkPushResponse push;
+        long tDaraja0 = System.currentTimeMillis();
         try {
             push = daraja.stkPush(claim.phone, claim.amount, claim.studentIdNumber, "School fees");
         } catch (PaymentException e) {
+            // Daraja refused or was unreachable: the student was never prompted, so this is a real failure.
             Log.w(TAG, "STK push failed for payment=" + paymentId + " : " + e.getMessage());
-            // If the request may have reached Daraja, the student MAY have been prompted. Without a
-            // CheckoutRequestID we cannot follow it up, so close it and flag it for a person.
-            String message = e.outcomeUnknown
-                    ? "We could not confirm the M-PESA request. If you entered your PIN, do not pay "
-                            + "again: contact the school office."
-                    : e.getMessage();
-            markFailedIfPending(ref, -1, message, e.outcomeUnknown);
+            markFailedIfPending(ref, -1, e.getMessage());
             out.addProperty("ok", false);
             out.addProperty("status", FAILED);
-            out.addProperty("message", message);
+            out.addProperty("message", e.getMessage());
             return out;
         }
 
@@ -115,6 +106,10 @@ final class PaymentService {
             Log.e(TAG, "Could not save Daraja ids for payment=" + paymentId, e);
             throw new PaymentException(500, "Payment started but could not be saved. Please wait or try again.");
         }
+
+        Log.i(TAG, "STK push timing -> checks " + tClaim + " ms, Daraja "
+                + (System.currentTimeMillis() - tDaraja0) + " ms, total "
+                + (System.currentTimeMillis() - t0) + " ms");
 
         out.addProperty("ok", true);
         out.addProperty("status", PENDING);
@@ -182,13 +177,7 @@ final class PaymentService {
         }
         String checkoutId = text(cb, "CheckoutRequestID");
         String merchantId = text(cb, "MerchantRequestID");
-        String rawCode = text(cb, "ResultCode");
-        if (checkoutId.isEmpty() || !rawCode.matches("-?[0-9]{1,9}")) {
-            // Without both we cannot tell what happened, so we must not close any payment.
-            Log.w(TAG, "Callback ignored: missing or invalid CheckoutRequestID / ResultCode");
-            return true;
-        }
-        int resultCode = Integer.parseInt(rawCode);
+        int resultCode = (int) Math.round(Double.parseDouble(text(cb, "ResultCode").isEmpty() ? "-1" : text(cb, "ResultCode")));
         String resultDesc = text(cb, "ResultDesc");
 
         Long amount = null;
@@ -202,8 +191,7 @@ final class PaymentService {
                 String name = text(item, "Name");
                 String value = item.get("Value").getAsString();
                 switch (name) {
-                    // longValueExact() refuses fractions: 99.6 must never be rounded up to match 100.
-                    case "Amount" -> amount = new BigDecimal(value).longValueExact();
+                    case "Amount" -> amount = new BigDecimal(value).setScale(0, java.math.RoundingMode.HALF_UP).longValueExact();
                     case "MpesaReceiptNumber" -> receipt = value;
                     case "PhoneNumber" -> phone = new BigDecimal(value).toBigInteger().toString();
                     case "TransactionDate" -> txDate = parseTxDate(new BigDecimal(value).toBigInteger().toString());
@@ -288,13 +276,7 @@ final class PaymentService {
             DocumentSnapshot p = tx.get(payRef).get();
             if (!p.exists()) return Outcome.REJECTED;
 
-            // A success CALLBACK may correct a payment that was closed as failed or cancelled
-            // (for example by an early query). Payments flagged for review are left to a person.
-            String current = p.getString("status");
-            boolean lateSuccess = r.resultCode() == 0 && "callback".equals(r.source())
-                    && (FAILED.equals(current) || CANCELLED.equals(current))
-                    && !Boolean.TRUE.equals(p.getBoolean("needsReview"));
-            if (!PENDING.equals(current) && !lateSuccess) {
+            if (!PENDING.equals(p.getString("status"))) {
                 return Outcome.DUPLICATE;
             }
             String expectedCheckout = p.getString("checkoutRequestId");
@@ -325,11 +307,7 @@ final class PaymentService {
             } else if (p.getString("studentIdNumber") == null
                     || !p.getString("studentIdNumber").equals(u.getString("registrationNo"))) {
                 problem = "Student number no longer matches the profile";
-            } else if (expectedAmount == null) {
-                problem = "Requested amount is missing";
-            } else if ("callback".equals(r.source()) && r.amount() == null) {
-                problem = "M-PESA did not report the amount paid";
-            } else if (r.amount() != null && !r.amount().equals(expectedAmount)) {
+            } else if (r.amount() != null && expectedAmount != null && !r.amount().equals(expectedAmount)) {
                 problem = "Amount mismatch: M-PESA " + r.amount() + " vs requested " + expectedAmount;
             } else if (r.phone() != null && !samePhone(r.phone(), p.getString("phone"))) {
                 if (Config.STRICT_PHONE_CHECK) {
@@ -368,8 +346,7 @@ final class PaymentService {
             student.put("amountPaid", FieldValue.increment(paid));
             student.put("mpesaReceiptNumber", r.receipt());
             student.put("checkoutRequestID", r.checkoutRequestId());
-            student.put("merchantRequestID", r.merchantRequestId() != null && !r.merchantRequestId().isEmpty()
-                    ? r.merchantRequestId() : p.getString("merchantRequestId"));
+            student.put("merchantRequestID", p.getString("merchantRequestId"));
             student.put("paymentDate", when);
             student.put("studentUid", uid);
             // update() touches ONLY these fields: name, reg number, etc. are left alone.
@@ -403,8 +380,8 @@ final class PaymentService {
             String checkout = p.getString("checkoutRequestId");
             if (checkout != null && !AWAITING.equals(checkout)) {
                 DarajaApi.StkQueryResponse q = daraja.stkQuery(checkout);
-                if (q.processing() || !FINAL_QUERY_CODES.contains(q.resultCode())) {
-                    Log.i(TAG, "No final result yet: checkout=" + checkout + " ResultCode=" + q.resultCode());
+                if (q.processing()) {
+                    Log.i(TAG, "Still processing at Daraja: checkout=" + checkout);
                 } else if (q.resultCode() == 0 && !Config.RECONCILE_SUCCESS_VIA_QUERY) {
                     Log.i(TAG, "Query says PAID but we wait for the callback (RECONCILE_SUCCESS_VIA_QUERY=false): checkout=" + checkout);
                 } else {
@@ -438,16 +415,9 @@ final class PaymentService {
                 long age = created == null ? 0 : now - created.toDate().getTime();
                 String checkout = d.getString("checkoutRequestId");
                 try {
-                    if (checkout == null || AWAITING.equals(checkout)) {
-                        // initiatedAt set = we began a push, so the student MAY have been prompted.
-                        Timestamp initiated = d.getTimestamp("initiatedAt");
-                        long idle = initiated == null ? age : now - initiated.toDate().getTime();
-                        if (idle > AWAITING_STALE_MS) {
-                            markFailedIfPending(d.getReference(), -1, initiated == null
-                                    ? "The payment was never started."
-                                    : "We could not confirm the M-PESA request. If you entered your PIN, "
-                                            + "do not pay again: contact the school office.",
-                                    initiated != null);
+                    if (AWAITING.equals(checkout)) {
+                        if (age > AWAITING_STALE_MS) {
+                            markFailedIfPending(d.getReference(), -1, "The payment was never started.");
                         }
                     } else if (age > RECONCILE_AFTER_MS) {
                         queryAndReconcile(null, d.getId());
@@ -465,7 +435,7 @@ final class PaymentService {
     // helpers
     // =====================================================================
 
-    private void markFailedIfPending(DocumentReference ref, int code, String desc, boolean needsReview) {
+    private void markFailedIfPending(DocumentReference ref, int code, String desc) {
         try {
             db.runTransaction(tx -> {
                 DocumentSnapshot p = tx.get(ref).get();
@@ -474,7 +444,6 @@ final class PaymentService {
                     m.put("status", FAILED);
                     m.put("resultCode", code);
                     m.put("resultDesc", desc);
-                    if (needsReview) m.put("needsReview", true);
                     m.put("updatedAt", FieldValue.serverTimestamp());
                     tx.update(ref, m);
                 }

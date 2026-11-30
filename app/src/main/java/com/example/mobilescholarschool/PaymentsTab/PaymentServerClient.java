@@ -33,11 +33,8 @@ final class PaymentServerClient {
         final boolean accepted;          // the server sent the STK push
         final String checkoutRequestId;  // null unless accepted
         final String message;            // for the student when something went wrong
-        final boolean closedByServer;    // the server marked the payment 'failed' in Firestore
 
-        StartResult(boolean reachedServer, boolean accepted, String checkoutRequestId, String message,
-                    boolean closedByServer) {
-            this.closedByServer = closedByServer;
+        StartResult(boolean reachedServer, boolean accepted, String checkoutRequestId, String message) {
             this.reachedServer = reachedServer;
             this.accepted = accepted;
             this.checkoutRequestId = checkoutRequestId;
@@ -57,24 +54,45 @@ final class PaymentServerClient {
         }
     }
 
+    /**
+     * Wakes the connection to the server (DNS, TLS, the tunnel) BEFORE the student taps Pay, so
+     * the real request is not the one that pays for it. Fire and forget; never throws.
+     */
+    static void warmUp() {
+        long t0 = System.currentTimeMillis();
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(MpesaConfig.SERVER_BASE_URL + "/health").openConnection();
+            c.setConnectTimeout(10_000);
+            c.setReadTimeout(10_000);
+            int code = c.getResponseCode();
+            Log.d(TAG, "Server warm-up -> HTTP " + code + " in " + (System.currentTimeMillis() - t0) + " ms");
+        } catch (IOException e) {
+            Log.w(TAG, "Server warm-up -> failed (" + e.getClass().getSimpleName() + ")");
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
     static StartResult startStkPush(String idToken, String paymentId) {
         try {
+            long t0 = System.currentTimeMillis();
             Response r = post("/api/stkpush", idToken, paymentId);
-            Log.d(TAG, "STK push -> HTTP " + r.code + " " + r.body);   // no secrets in this body
+            Log.d(TAG, "STK push -> HTTP " + r.code + " in " + (System.currentTimeMillis() - t0)
+                    + " ms " + r.body);   // no secrets in this body
             JSONObject json = parse(r.body);
             if (r.code == 200 && json.optBoolean("ok", false)) {
                 String checkout = json.optString("checkoutRequestId", "");
                 Log.d(TAG, "CheckoutRequestID -> " + checkout);
-                return new StartResult(true, true, checkout, null, false);
+                return new StartResult(true, true, checkout, null);
             }
             String message = json.optString("message", json.optString("error", "Payment could not be started."));
-            return new StartResult(true, false, null, message,
-                    PaymentRecord.STATUS_FAILED.equals(json.optString("status")));
+            return new StartResult(true, false, null, message);
         } catch (IOException e) {
             Log.e(TAG, "STK push -> could not reach the payment server", e);
-            // A timeout can happen AFTER the server sent the prompt, so do not claim nothing happened.
-            return new StartResult(false, false, null, "No answer from the payment server. If an M-PESA "
-                    + "prompt appears, do not start another payment.", false);
+            return new StartResult(false, false, null, "Could not reach the payment server.");
         }
     }
 

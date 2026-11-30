@@ -42,7 +42,8 @@ public final class Server {
                 .setCredentials(GoogleCredentials.getApplicationDefault()).build());
         Firestore db = FirestoreClient.getFirestore();
 
-        PaymentService service = new PaymentService(db, new DarajaApi());
+        DarajaApi daraja = new DarajaApi();
+        PaymentService service = new PaymentService(db, daraja);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(Config.PORT), 0);
         server.setExecutor(Executors.newFixedThreadPool(8));
@@ -57,9 +58,6 @@ public final class Server {
                 reply(ex, 200, service.startStkPush(uid, paymentId));
             } catch (PaymentException e) {
                 replyError(ex, e);
-            } catch (RuntimeException e) {
-                Log.e(TAG, "/api/stkpush crashed", e);
-                reply(ex, 500, json("error", "Server error. Please try again."));
             }
         });
 
@@ -71,9 +69,6 @@ public final class Server {
                 reply(ex, 200, service.queryAndReconcile(uid, paymentId));
             } catch (PaymentException e) {
                 replyError(ex, e);
-            } catch (RuntimeException e) {
-                Log.e(TAG, "/api/stkquery crashed", e);
-                reply(ex, 500, json("error", "Server error. Please try again."));
             }
         });
 
@@ -88,17 +83,11 @@ public final class Server {
             JsonObject body;
             try {
                 body = JsonParser.parseString(readBody(ex)).getAsJsonObject();
-            } catch (IOException | RuntimeException e) {
+            } catch (RuntimeException e) {
                 reply(ex, 400, json("error", "bad json"));
                 return;
             }
-            boolean saved;
-            try {
-                saved = service.handleCallback(body);
-            } catch (RuntimeException e) {
-                Log.e(TAG, "Callback processing crashed", e);
-                saved = false;
-            }
+            boolean saved = service.handleCallback(body);
             if (saved) {
                 JsonObject ack = new JsonObject();
                 ack.addProperty("ResultCode", 0);
@@ -112,6 +101,20 @@ public final class Server {
         // Delayed-callback safety net.
         ScheduledExecutorService sweeper = Executors.newSingleThreadScheduledExecutor();
         sweeper.scheduleWithFixedDelay(service::sweepPending, 30, 30, TimeUnit.SECONDS);
+
+        // Warm-up: open the Firestore connection and fetch the Daraja token NOW, so the first
+        // payment is not the one that pays for them. Then keep the token fresh (it lasts ~1 hour).
+        Executors.newSingleThreadExecutor().execute(() -> {
+            long t0 = System.currentTimeMillis();
+            try {
+                db.collection("payments").limit(1).get().get();
+                Log.i(TAG, "Warm-up: Firestore connection ready in " + (System.currentTimeMillis() - t0) + " ms");
+            } catch (Exception e) {
+                Log.w(TAG, "Warm-up: Firestore not ready yet: " + e);
+            }
+            daraja.warmUp();
+        });
+        sweeper.scheduleWithFixedDelay(daraja::warmUp, 50, 50, TimeUnit.MINUTES);
 
         server.start();
         Log.i(TAG, "Payment server (SANDBOX) listening on port " + Config.PORT);

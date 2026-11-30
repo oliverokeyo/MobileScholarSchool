@@ -47,9 +47,18 @@ public class StudentListDialog extends BaseListDialog {
 
     @Override protected String initialFilter() { return requireArguments().getString(ARG_FILTER, ""); }
 
-    @Override protected String addLabel() { return "Report"; }
+    @Override protected String addLabel() { return "Report / Print"; }
 
-    @Override protected void onAdd() { ReportHelper.showRegistrationReport(requireActivity()); }
+    @Override protected void onAdd() {
+        String scope = dept() == null ? "(all students)" : course() == null ? "(" + dept() + ")" : "(" + dept() + " · " + course() + ")";
+        choose("Report / Print", new String[]{
+                "View & share registration list",
+                "Print registered students " + scope,
+                "Print unregistered students " + scope}, new Runnable[]{
+                () -> ReportHelper.showRegistrationReport(requireActivity()),
+                () -> PrintHelper.printStudents(requireActivity(), true, dept(), course()),
+                () -> PrintHelper.printStudents(requireActivity(), false, dept(), course())});
+    }
 
     @Override protected String emptyText() { return "No students found."; }
 

@@ -67,7 +67,14 @@ public class BookRequestListDialog extends BaseListDialog {
                 () -> confirm("Approve request?", "A loan is created and one copy leaves the shelf. The student is due to return it on "
                         + AdminUi.date(AdminRepo.millis(req, "returnDate")) + ".", "Approve",
                         () -> AdminRepo.approveRequest(req, afterAction("Approved. The book is now issued."))),
-                () -> confirm("Reject request?", "The student will see it as rejected.", "Reject",
-                        () -> AdminRepo.rejectRequest(req, afterAction("Request rejected.")))});
+                () -> new FormBuilder(requireContext(), "Reject request")
+                        .note("The student will see it as rejected. You can add a reason they will read.")
+                        .text("note", "Reason (optional, up to 300 characters)", "",
+                                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
+                        .show("Reject", v -> {
+                            if (v.get("note").length() > 300) return "Keep the reason under 300 characters.";
+                            AdminRepo.rejectRequest(req, v.get("note"), afterAction("Request rejected."));
+                            return null;
+                        })});
     }
 }
