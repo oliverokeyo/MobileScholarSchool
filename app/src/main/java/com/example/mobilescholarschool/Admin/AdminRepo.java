@@ -240,6 +240,7 @@ public final class AdminRepo {
                 loan.put("bookTitle", str(freshBook, "title"));
                 loan.put("author", str(freshBook, "author"));
                 loan.put("isbn", str(freshBook, "isbn"));
+                loan.put("borrowDate", freshReq.getTimestamp("borrowDate"));   // the student's Borrowed Books card shows this
                 loan.put("issuedAt", FieldValue.serverTimestamp());
                 loan.put("dueDate", freshReq.getTimestamp("returnDate"));
                 loan.put("returnedAt", null);   // null = still out (the student app checks this field)
@@ -260,9 +261,11 @@ public final class AdminRepo {
         }).addOnFailureListener(e -> r.fail(message(e)));
     }
 
-    public static void rejectRequest(DocumentSnapshot req, Result r) {
+    /** note is optional; when given, the student reads it under the request in My Requests. */
+    public static void rejectRequest(DocumentSnapshot req, String note, Result r) {
         Map<String, Object> m = new HashMap<>();
         m.put("status", "rejected");
+        if (note != null && !note.trim().isEmpty()) m.put("adminNote", note.trim());
         m.put("decidedAt", FieldValue.serverTimestamp());
         m.put("decidedBy", uid());
         run(req.getReference().update(m), r);

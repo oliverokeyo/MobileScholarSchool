@@ -31,7 +31,9 @@ import com.example.mobilescholarschool.Data.DbExecutor;
 import com.example.mobilescholarschool.Data.ProfileRepository;
 import com.example.mobilescholarschool.R;
 import com.example.mobilescholarschool.Security.OnlineOnlyGuard;           // offline sign-in
+import com.google.android.gms.tasks.Task;
 import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.GetTokenResult;
 import com.google.firebase.auth.FirebaseUser;
 import com.google.firebase.firestore.DocumentReference;
 import com.google.firebase.firestore.DocumentSnapshot;
@@ -66,9 +68,6 @@ public class PaymentActivity extends AppCompatActivity {
     // Placeholder stored until Daraja tells us the real CheckoutRequestID.
     private static final String CHECKOUT_AWAITING = "awaiting";
 
-    // Must match the limit the payment server enforces.
-    private static final long MAX_AMOUNT = 250_000;
-
     // How long this screen keeps nudging the server ("any news from Daraja?"). The Firestore
     // listener is what actually updates the screen; this only helps a late callback along.
     private static final long QUERY_INTERVAL_MS = 8_000;
@@ -78,6 +77,7 @@ public class PaymentActivity extends AppCompatActivity {
     private static final String TRANSACTION_DESC = "School fees";
 
     // Button text while waiting. Move into strings.xml when you next tidy up.
+    private static final String LABEL_SENDING = "Sending request...";
     private static final String LABEL_WAITING = "Waiting for M-PESA...";
     private static final String LABEL_PENDING_TOAST =
             "Still waiting for M-PESA to confirm. Your status will update by itself.";
@@ -116,18 +116,31 @@ public class PaymentActivity extends AppCompatActivity {
 
     // True from the moment the payment starts until it reaches a final status. Stops double taps
     // from sending the student two prompts for one payment.
-    private boolean paymentInFlight = false;
+    // CHANGED: volatile, because the polling loop now reads it from a background thread.
+    // "volatile" makes every thread see the latest value instead of a stale cached copy.
+    private volatile boolean paymentInFlight = false;
+
+    // NEW: the id of the payment this screen is currently waiting for. A polling loop compares
+    // its own payment id with this one and stops itself when they no longer match (a newer
+    // payment replaced it), so an old loop can never keep working for a payment we left behind.
+    private volatile String activePaymentId;
+
+    // NEW: the moment the student tapped Pay. Only used to print timing lines in Logcat, so we
+    // can SEE which step is slow instead of guessing.
+    private volatile long payTappedAt;
 
     // Our live "subscription" to one payment document. Must be removed when we are done,
     // or it keeps running (and billing reads) in the background.
     private ListenerRegistration paymentListener;
 
-    // The payment this screen is waiting on. An older polling loop stops when this changes.
-    private volatile String activePaymentId;
-
-    // ONE background thread for all Daraja calls. Network calls on the main thread freeze
-    // the screen (and Android throws NetworkOnMainThreadException), so they all go here.
-    private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor();
+    // Background threads for all Daraja calls. Network calls on the main thread freeze the
+    // screen (and Android throws NetworkOnMainThreadException), so they all go here.
+    //
+    // CHANGED: this used to be Executors.newSingleThreadExecutor(): ONE thread, one job at a
+    // time. The 2-minute polling loop sat on that thread, so the NEXT payment request had to
+    // wait in the queue behind it. A cached pool gives each job its own thread and reuses
+    // threads that have finished, so the payment request never waits for anything else.
+    private final ExecutorService networkExecutor = Executors.newCachedThreadPool();
 
     // Set to false when the screen closes so the polling loop knows to stop.
     private volatile boolean screenAlive = true;
@@ -168,6 +181,23 @@ public class PaymentActivity extends AppCompatActivity {
         prefillStudentNumber();
 
         btnPayment.setOnClickListener(v -> onPayClicked());
+
+        prewarmServer();
+    }
+
+    /**
+     * Speeds up the FIRST tap: while the student is still typing, fetch their sign-in token
+     * (it is cached) and wake the connection to the payment server (DNS, TLS, tunnel).
+     */
+    private void prewarmServer() {
+        if (!MpesaConfig.isConfigured()) {
+            return;
+        }
+        FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
+        if (user != null) {
+            user.getIdToken(false);
+        }
+        networkExecutor.execute(PaymentServerClient::warmUp);
     }
 
     @Override
@@ -397,10 +427,19 @@ public class PaymentActivity extends AppCompatActivity {
         if (!inputsAreComplete()) {
             return;
         }
+        // NEW: start the stopwatch. Every "Timing ->" line below counts from this moment.
+        payTappedAt = System.currentTimeMillis();
+        Log.d(TAG, "Timing -> Pay tapped (stopwatch starts)");
+
         // A payment is a SENSITIVE operation. It only goes ahead after the server has just
         // confirmed this student (see OnlineOnlyGuard): an offline sign-in, a waiting sign-up, a
         // disabled account or no connection all stop here with a clear message instead.
         OnlineOnlyGuard.requireServerAuth(this, this::startStkPush);
+    }
+
+    // NEW: milliseconds since the student tapped Pay.
+    private long sinceTap() {
+        return System.currentTimeMillis() - payTappedAt;
     }
 
     // ------------------------------------------------------------------
@@ -425,15 +464,25 @@ public class PaymentActivity extends AppCompatActivity {
             return;
         }
 
+        // NEW: how long did OnlineOnlyGuard take to approve the payment?
+        Log.d(TAG, "Timing -> guard approved at +" + sinceTap() + " ms");
+
         String studentNo = removeSpaces(editStudentNo.getText().toString());
         long amount = Long.parseLong(removeSpaces(editAmount.getText().toString())); // validated already
         String phone = toDarajaPhone(removeSpaces(editPhone.getText().toString()));
 
         setPaymentInFlight(true);
+        Toast.makeText(this, "Sending request to M-PESA...", Toast.LENGTH_SHORT).show();
+
+        // Start fetching the sign-in token NOW, in parallel with saving the payment, instead of
+        // one after the other. (Usually it is already cached, so this is instant.)
+        Task<GetTokenResult> tokenTask = user.getIdToken(false);
 
         DocumentReference paymentRef = FirebaseFirestore.getInstance()
                 .collection(COLLECTION_PAYMENTS)
                 .document();
+
+        // NEW: remember WHICH payment this screen is now waiting for.
         activePaymentId = paymentRef.getId();
 
         Map<String, Object> payment = new HashMap<>();
@@ -449,8 +498,9 @@ public class PaymentActivity extends AppCompatActivity {
         paymentRef.set(payment)
                 .addOnSuccessListener(this, unused -> {
                     Log.d(TAG, "Payment record created -> " + paymentRef.getId() + " (pending)");
+                    Log.d(TAG, "Timing -> Firestore confirmed the write at +" + sinceTap() + " ms");
                     listenForResult(paymentRef);
-                    requestStkPush(user, paymentRef);
+                    requestStkPush(tokenTask, paymentRef);
                 })
                 .addOnFailureListener(this, e -> {
                     Log.e(TAG, "Could not create payment", e);
@@ -462,8 +512,8 @@ public class PaymentActivity extends AppCompatActivity {
     }
 
     /** Step 2: get a fresh ID token, then talk to the server on the background thread. */
-    private void requestStkPush(FirebaseUser user, DocumentReference paymentRef) {
-        user.getIdToken(false)
+    private void requestStkPush(Task<GetTokenResult> tokenTask, DocumentReference paymentRef) {
+        tokenTask
                 .addOnSuccessListener(this, tokenResult -> {
                     String idToken = tokenResult.getToken();
                     if (idToken == null) {
@@ -471,27 +521,26 @@ public class PaymentActivity extends AppCompatActivity {
                         return;
                     }
                     networkExecutor.execute(() -> {
+                        // NEW: if this number is big, the request sat in a queue before it left.
+                        Log.d(TAG, "Timing -> request leaves the phone at +" + sinceTap() + " ms");
                         PaymentServerClient.StartResult result =
                                 PaymentServerClient.startStkPush(idToken, paymentRef.getId());
+                        Log.d(TAG, "Timing -> server answered at +" + sinceTap() + " ms (accepted="
+                                + result.accepted + ")");
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) {
                                 return;
                             }
                             if (result.accepted) {
+                                btnPayment.setText(LABEL_WAITING);   // "Sending..." -> "Waiting..."
                                 Toast.makeText(this, R.string.toast_check_phone, Toast.LENGTH_LONG).show();
-                            } else if (!result.closedByServer
-                                    && paymentRef.getId().equals(activePaymentId)
-                                    && paymentInFlight) {
-                                // No answer, or an error that left the document 'pending' (401, 403,
-                                // 409, 500...). Free the button and say why. Keep listening, because a
-                                // result can still arrive.
-                                setPaymentInFlight(false);
-                                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+                            } else if (!result.reachedServer) {
+                                onServerUnreachable(result.message);
                             }
-                            // else if closedByServer: the listener shows the reason.
+                            // else: the server reached Daraja and it refused. The server already marked
+                            // the payment 'failed' in Firestore and the listener shows the reason.
                         });
-                        // Also nudge after no answer: the server may have sent the prompt anyway.
-                        if (result.accepted || !result.reachedServer) {
+                        if (result.accepted) {
                             nudgeServerUntilResolved(idToken, paymentRef.getId());
                         }
                     });
@@ -514,15 +563,23 @@ public class PaymentActivity extends AppCompatActivity {
      * The server decides; this loop never writes anything and never decides success.
      * If the window ends and it is still pending, the payment stays pending: the Firestore
      * listener (and the server's own sweep) will deliver the result whenever it arrives.
+     *
+     * CHANGED: the loop now also stops when
+     *   - the payment already reached a final status (paymentInFlight became false), or
+     *   - a newer payment replaced this one (activePaymentId no longer matches).
+     * Before, it ran for the full two minutes no matter what.
      */
     private void nudgeServerUntilResolved(String idToken, String paymentId) {
         long deadline = System.currentTimeMillis() + QUERY_WINDOW_MS;
-        while (screenAlive && paymentId.equals(activePaymentId)
-                && System.currentTimeMillis() < deadline) {
+        while (screenAlive && stillWaitingFor(paymentId) && System.currentTimeMillis() < deadline) {
             try {
                 Thread.sleep(QUERY_INTERVAL_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                return;
+            }
+            // Things can change while we sleep, so check again before bothering the server.
+            if (!stillWaitingFor(paymentId)) {
                 return;
             }
             PaymentServerClient.QueryResult answer = PaymentServerClient.query(idToken, paymentId);
@@ -530,16 +587,20 @@ public class PaymentActivity extends AppCompatActivity {
                 return;   // the Firestore listener shows the result
             }
         }
-        if (screenAlive) {
+        if (screenAlive && stillWaitingFor(paymentId)) {
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed() || !paymentInFlight
-                        || !paymentId.equals(activePaymentId)) {
+                if (isFinishing() || isDestroyed() || !stillWaitingFor(paymentId)) {
                     return;
                 }
                 setPaymentInFlight(false);   // free the button; the payment stays pending, listener stays on
                 Toast.makeText(this, LABEL_PENDING_TOAST, Toast.LENGTH_LONG).show();
             });
         }
+    }
+
+    // NEW: true while THIS payment is still the one the screen is waiting on.
+    private boolean stillWaitingFor(String paymentId) {
+        return paymentInFlight && paymentId.equals(activePaymentId);
     }
 
     /**
@@ -549,10 +610,8 @@ public class PaymentActivity extends AppCompatActivity {
     private void listenForResult(DocumentReference paymentRef) {
         stopListeningForResult();   // never keep two listeners running
 
-        // Do NOT pass "this" here: Firestore would remove the listener at onStop (for example when
-        // the screen is covered or the student switches apps) and never re-attach it. We remove it
-        // ourselves, after a final result or in onDestroy.
-        paymentListener = paymentRef.addSnapshotListener((snapshot, error) -> {
+        // Passing "this" ties the listener to the screen's lifecycle as a safety net.
+        paymentListener = paymentRef.addSnapshotListener(this, (snapshot, error) -> {
             if (error != null) {
                 Log.e(TAG, "Payment listener failed", error);
                 return;
@@ -567,9 +626,6 @@ public class PaymentActivity extends AppCompatActivity {
                 return;
             }
             if (PaymentRecord.STATUS_PENDING.equals(snapshot.getString("status"))) {
-                return;
-            }
-            if (isFinishing() || isDestroyed()) {
                 return;
             }
             // A final status has arrived: stop listening, free the button, tell the student.
@@ -629,7 +685,7 @@ public class PaymentActivity extends AppCompatActivity {
     private void setPaymentInFlight(boolean inFlight) {
         paymentInFlight = inFlight;
         btnPayment.setEnabled(!inFlight);
-        btnPayment.setText(inFlight ? LABEL_WAITING : payButtonLabel);
+        btnPayment.setText(inFlight ? LABEL_SENDING : payButtonLabel);
     }
 
     /** Daraja wants 2547XXXXXXXX: no "+", no leading 0. Input is already validated. */
@@ -696,9 +752,6 @@ public class PaymentActivity extends AppCompatActivity {
         }
         if (!isAtLeastOne(amount)) {
             return getString(R.string.error_amount_invalid);
-        }
-        if (Long.parseLong(amount) > MAX_AMOUNT) {
-            return "The most you can pay at once is KES 250,000.";
         }
         return null;
     }

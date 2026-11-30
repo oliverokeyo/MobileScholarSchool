@@ -28,6 +28,9 @@ public class DepartmentsAdminFragment extends AdminScreenFragment {
                 "No payment made yet.", v -> open(StudentListDialog.newInstance(null, null, "unregistered"), "unregistered"));
         AdminUi.serviceRow(requireContext(), content, R.drawable.ic_requestedbooks, "Registration List",
                 "Generate the registered / unregistered list.", v -> ReportHelper.showRegistrationReport(requireActivity()));
+        AdminUi.serviceRow(requireContext(), content, R.drawable.ic_student, "Print Registered Students",
+                "Print or save as PDF every student whose payment is confirmed.",
+                v -> PrintHelper.printStudents(requireActivity(), true, null, null));
         AdminUi.sectionTitle(requireContext(), content, "Departments & courses");
         AdminUi.serviceRow(requireContext(), content, R.drawable.ic_units, "Browse Departments",
                 "See courses and students in each department.", v -> open(new DepartmentListDialog(), "departments"));
