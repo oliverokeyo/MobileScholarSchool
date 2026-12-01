@@ -16,6 +16,7 @@ final class PaymentFormat {
     private static final int COLOR_PENDING = 0xFFE65100;    // dark orange
     private static final int COLOR_CANCELLED = 0xFF616161;  // grey
     private static final int COLOR_FAILED = 0xFFB71C1C;     // dark red
+    private static final int COLOR_TIMEOUT = 0xFF6D4C41;    // brown: "not completed", not an error
 
     private PaymentFormat() { }
 
@@ -47,6 +48,9 @@ final class PaymentFormat {
         if (PaymentRecord.STATUS_FAILED.equals(status)) {
             return context.getString(R.string.tx_status_failed);
         }
+        if (PaymentRecord.STATUS_TIMEOUT.equals(status)) {
+            return context.getString(R.string.tx_status_timeout);
+        }
         return context.getString(R.string.tx_status_pending);
     }
 
@@ -60,7 +64,57 @@ final class PaymentFormat {
         if (PaymentRecord.STATUS_FAILED.equals(status)) {
             return COLOR_FAILED;
         }
+        if (PaymentRecord.STATUS_TIMEOUT.equals(status)) {
+            return COLOR_TIMEOUT;
+        }
         return COLOR_PENDING;
+    }
+
+    /**
+     * Title and message for every outcome that is NOT a success. The result dialog, the bell and
+     * the late-result toast all call these, so they can never word the same event differently.
+     * Note the careful split: only a real FAILED is called "failed".
+     */
+    static String problemTitle(Context context, PaymentRecord record) {
+        if (PaymentRecord.STATUS_CANCELLED.equals(record.status)) {
+            return context.getString(R.string.payment_cancelled_title);
+        }
+        if (record.isTimeout()) {
+            return context.getString(R.string.payment_timeout_title);
+        }
+        if (record.hasResultCode(PaymentRecord.RESULT_COULD_NOT_START)) {
+            return context.getString(R.string.payment_not_started_title);
+        }
+        return context.getString(R.string.payment_failed_title);
+    }
+
+    static String problemMessage(Context context, PaymentRecord record) {
+        if (PaymentRecord.STATUS_CANCELLED.equals(record.status)) {
+            return context.getString(R.string.payment_cancelled_message);
+        }
+        if (record.isTimeout()) {
+            return context.getString(record.hasResultCode(PaymentRecord.RESULT_NOT_CONFIRMED)
+                    ? R.string.payment_not_confirmed_message
+                    : R.string.payment_timeout_message);
+        }
+        if (record.hasResultCode(PaymentRecord.RESULT_COULD_NOT_START)) {
+            return context.getString(R.string.payment_not_started_message);
+        }
+        // Plain-language wording for the Daraja failures students meet most often.
+        if (record.hasResultCode(1001)) {
+            return context.getString(R.string.payment_busy_message);
+        }
+        if (record.hasResultCode(1)) {
+            return context.getString(R.string.payment_insufficient_message);
+        }
+        if (record.hasResultCode(2001)) {
+            return context.getString(R.string.payment_wrong_pin_message);
+        }
+        String base = record.resultDesc == null || record.resultDesc.isEmpty()
+                ? context.getString(R.string.payment_failed_default) : record.resultDesc;
+        // Show the real M-PESA code too. While you are testing, this tells you exactly why.
+        return record.resultCode == null
+                ? base : context.getString(R.string.payment_code_format, base, record.resultCode.intValue());
     }
 
     /** The small grey line under a transaction: a reference for a success, the reason otherwise. */

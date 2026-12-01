@@ -32,7 +32,9 @@ public class NotificationsDialogFragment extends DialogFragment
 
     public static final String TAG = "NotificationsDialog";
 
-    // A payment still "pending" after this long is stale, so we stop nagging about the PIN.
+    // A payment still "pending" after this long gets a calmer message ("not confirmed yet, do
+    // not pay again") instead of "enter your PIN". CHANGED: it used to VANISH after this time,
+    // which made a still-unresolved payment look like it never happened.
     private static final long PENDING_WINDOW_MS = 10 * 60 * 1000;
 
     private PaymentsViewModel viewModel;
@@ -140,24 +142,20 @@ public class NotificationsDialogFragment extends DialogFragment
                                 : R.string.payment_success_message, money),
                         time, color));
 
-            } else if (PaymentRecord.STATUS_CANCELLED.equals(payment.status)) {
+            } else if (payment.isPending()) {
+                boolean fresh = now - payment.createdAt.getTime() <= PENDING_WINDOW_MS;
                 items.add(new Item(
-                        getString(R.string.payment_cancelled_title),
-                        getString(R.string.payment_cancelled_message),
+                        getString(R.string.notif_pending_title),
+                        getString(fresh ? R.string.toast_check_phone : R.string.notif_pending_delayed),
                         time, color));
 
-            } else if (PaymentRecord.STATUS_PENDING.equals(payment.status)) {
-                if (now - payment.createdAt.getTime() <= PENDING_WINDOW_MS) {
-                    items.add(new Item(
-                            getString(R.string.notif_pending_title),
-                            getString(R.string.toast_check_phone),
-                            time, color));
-                }
-
             } else {
-                String reason = payment.resultDesc == null || payment.resultDesc.isEmpty()
-                        ? getString(R.string.payment_failed_default) : payment.resultDesc;
-                items.add(new Item(getString(R.string.payment_failed_title), reason, time, color));
+                // Cancelled, not completed (timeout) or genuinely failed: each worded by
+                // PaymentFormat, the same source the result dialog uses.
+                items.add(new Item(
+                        PaymentFormat.problemTitle(requireContext(), payment),
+                        PaymentFormat.problemMessage(requireContext(), payment),
+                        time, color));
             }
         }
         return items;

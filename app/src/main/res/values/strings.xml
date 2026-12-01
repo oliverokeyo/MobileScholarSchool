@@ -144,6 +144,22 @@
     <string name="payment_failed_title">Payment failed</string>
     <string name="payment_failed_default">Please try again.</string>
 
+    <!-- NEW: pending / not completed / not started wording (toasts, dialogs and the bell share it).
+         Only a REAL failure says "failed". -->
+    <string name="toast_still_pending">Still waiting for M-PESA to confirm. Your payment stays Pending and will update by itself.</string>
+    <string name="notif_pending_delayed">M-PESA has not confirmed yet. This can take a few minutes. It will update by itself, so please do not pay again.</string>
+    <string name="payment_timeout_title">Payment not completed</string>
+    <string name="payment_timeout_message">M-PESA did not get a response from the phone in time. Nothing was charged. You can try again.</string>
+    <string name="payment_not_confirmed_message">We could not confirm whether the request reached M-PESA. If you were charged, keep your M-PESA SMS and contact the school.</string>
+    <string name="payment_not_started_title">Could not start payment</string>
+    <string name="payment_not_started_message">The request did not reach M-PESA, so no payment was made. Check your connection and try again.</string>
+    <string name="tx_status_timeout">Not completed</string>
+    <string name="toast_payment_already_pending">A payment is still waiting for your M-PESA PIN. Finish it, or wait a few minutes, before paying again.</string>
+    <string name="payment_busy_message">Another M-PESA request is still open on this phone, so this one was refused. Finish or wait out the earlier prompt, then try again. Check your M-PESA messages: the earlier payment may have gone through.</string>
+    <string name="payment_insufficient_message">Your M-PESA balance is too low for this payment.</string>
+    <string name="payment_wrong_pin_message">The M-PESA PIN was wrong. Please try again.</string>
+    <string name="payment_code_format">%1$s (M-PESA code %2$d)</string>
+
     <!-- NEW: shared button -->
     <string name="btn_close">Close</string>
 

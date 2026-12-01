@@ -23,8 +23,13 @@ import java.util.TimeZone;
  * Talks to Safaricom's Daraja API: get a token, send an STK push, ask how it went.
  *
  * EVERY method here makes a network call and BLOCKS until it finishes. Android forbids that on
- * the main thread (the screen would freeze), so PaymentActivity calls them from a background
+ * the main thread (the screen would freeze), so PaymentTracker calls them from a background
  * thread only.
+ *
+ * SECURITY WARNING: this class needs the consumer key, consumer secret and passkey from
+ * MpesaConfig, which means they are compiled INTO the app. Anyone can unpack an APK and read
+ * them. That is acceptable for the Daraja SANDBOX (fake money, shared test credentials) and
+ * NEVER acceptable for production credentials.
  */
 final class DarajaClient {
 
@@ -34,6 +39,14 @@ final class DarajaClient {
     // Daraja rejects longer text in these two fields.
     private static final int MAX_ACCOUNT_REFERENCE = 12;
     private static final int MAX_TRANSACTION_DESC = 13;
+
+    // parseCode() returns this when the ResultCode could not be read. It is NOT a payment result.
+    private static final int CODE_UNREADABLE = Integer.MIN_VALUE;
+
+    // Daraja reports "the customer has not answered yet" in TWO different ways: as an HTTP error
+    // saying the transaction is "being processed", OR as a normal answer carrying ResultCode
+    // 4999 ("The transaction is still under processing"). Both mean WAIT, neither means FAILED.
+    private static final int CODE_STILL_PROCESSING = 4999;
 
     private DarajaClient() { }
 
@@ -67,8 +80,20 @@ final class DarajaClient {
 
     /** Daraja answered, but with a refusal. The message is safe to show to the student. */
     static final class DarajaException extends Exception {
+        /**
+         * True when we cannot be sure the request was NOT delivered (for example a 5xx from
+         * Safaricom's gateway). In that case the prompt may be on the customer's phone, so the
+         * caller must not call the payment "failed".
+         */
+        final boolean requestMaybeSent;
+
         DarajaException(String message) {
+            this(message, false);
+        }
+
+        DarajaException(String message, boolean requestMaybeSent) {
             super(message);
+            this.requestMaybeSent = requestMaybeSent;
         }
     }
 
@@ -147,7 +172,11 @@ final class DarajaClient {
 
         String reason = json.optString("errorMessage",
                 json.optString("ResponseDescription", "HTTP " + response.code));
-        throw new DarajaException("M-PESA refused the request: " + reason);
+
+        // A 4xx (or a 200 with a non-zero ResponseCode) is a clear "no": no prompt was sent.
+        // A 5xx is Safaricom's server stumbling: the prompt MAY still have gone out.
+        boolean maybeSent = response.code >= 500;
+        throw new DarajaException("M-PESA refused the request: " + reason, maybeSent);
     }
 
     // ------------------------------------------------------------------
@@ -175,15 +204,24 @@ final class DarajaClient {
 
         // A real answer: the customer has paid, cancelled or failed.
         if (response.code == 200 && json.has("ResultCode")) {
-            return new StkQueryResult(false,
-                    parseCode(json.optString("ResultCode")),
-                    json.optString("ResultDesc"));
+            int code = parseCode(json.optString("ResultCode"));
+            String desc = json.optString("ResultDesc");
+            if (code == CODE_STILL_PROCESSING || looksInProgress(desc)) {
+                // CHANGED: this used to be recorded as FAILED, 12 seconds after the push.
+                return new StkQueryResult(true, code, desc);
+            }
+            if (code == CODE_UNREADABLE) {
+                // CHANGED: this used to become -1, which the app then treated as a FAILURE.
+                // An answer we cannot read is not an answer: keep waiting.
+                return new StkQueryResult(true, -1, "Unreadable result code; asking again.");
+            }
+            return new StkQueryResult(false, code, desc);
         }
 
         // While the customer is still looking at the prompt, Daraja answers with an ERROR
         // saying the transaction is being processed. That is not a failure: ask again later.
         String message = json.optString("errorMessage", "");
-        if (message.toLowerCase(Locale.ROOT).contains("being processed")) {
+        if (looksInProgress(message)) {
             return new StkQueryResult(true, -1, message);
         }
 
@@ -193,6 +231,12 @@ final class DarajaClient {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /** True when Daraja's wording says the customer has not answered yet. */
+    private static boolean looksInProgress(String text) {
+        String lower = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        return lower.contains("being processed") || lower.contains("under processing");
+    }
 
     /** Daraja's clock is Kenya time. Using the phone's own zone would break the password. */
     private static String timestamp() {
@@ -257,12 +301,12 @@ final class DarajaClient {
         }
     }
 
-    /** Daraja sends ResultCode as text ("0"). -1 means we could not read it. */
+    /** Daraja sends ResultCode as text ("0"). CODE_UNREADABLE means we could not read it. */
     private static int parseCode(String text) {
         try {
             return Integer.parseInt(text.trim());
         } catch (NumberFormatException e) {
-            return -1;
+            return CODE_UNREADABLE;
         }
     }
 

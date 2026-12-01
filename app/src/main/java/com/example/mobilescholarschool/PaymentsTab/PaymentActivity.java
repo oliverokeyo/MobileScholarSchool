@@ -40,9 +40,9 @@ import com.google.firebase.firestore.FirebaseFirestore;
 import com.google.firebase.firestore.ListenerRegistration;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 public class PaymentActivity extends AppCompatActivity {
@@ -66,15 +66,20 @@ public class PaymentActivity extends AppCompatActivity {
     // Placeholder stored until Daraja tells us the real CheckoutRequestID.
     private static final String CHECKOUT_AWAITING = "awaiting";
 
-    // Daraja ResultCodes (the real callback and the Query endpoint use these same numbers).
-    private static final int RESULT_SUCCESS = 0;
-    private static final int RESULT_CANCELLED_BY_USER = 1032;
-    private static final int RESULT_TIMEOUT = 1037;
-    private static final int RESULT_COULD_NOT_START = -1;   // ours: the push never left the phone
+    // How far back we look for a payment whose answer we never received (app closed, rotated...).
+    // CHANGED: replaces the old 90-second POLL_TIMEOUT_MS that wrote FAILED all by itself.
+    private static final long RESUME_PENDING_MS = 24L * 60 * 60 * 1000;   // pending: up to a day
+    private static final long RESUME_TIMEOUT_MS = 10L * 60 * 1000;        // timed out: a late success is only plausible soon
+    private static final long AWAITING_GRACE_MS = 10L * 60 * 1000;        // no ticket number after this = not confirmed
 
-    // How we ask Daraja "has the customer answered yet?"
-    private static final long POLL_INTERVAL_MS = 5_000;     // asking too early just says "processing"
-    private static final long POLL_TIMEOUT_MS = 90_000;     // the prompt on the phone expires too
+    // NEW: while a payment is younger than this and still pending, its PIN prompt may still be open
+    // on the phone. A second push now would be refused by Daraja (code 1001, "a transaction is
+    // already in process for the current subscriber"), so we do not send one.
+    private static final long PROMPT_STILL_OPEN_MS = 3L * 60 * 1000;
+
+    // NEW: a late FAILED/CANCELLED result is only news if the payment is recent. An old payment
+    // finishing in the background must not pop a "Payment failed" toast over a new payment.
+    private static final long LATE_FAILURE_TOAST_MS = 15L * 60 * 1000;
 
     // Shown on the customer's M-PESA statement. Daraja allows 13 characters at most.
     private static final String TRANSACTION_DESC = "School fees";
@@ -109,7 +114,7 @@ public class PaymentActivity extends AppCompatActivity {
 
     // Told whenever the payments change, so the chip updates itself the moment a payment
     // succeeds. (A field, not a lambda in onStart, so onStop can remove the SAME object.)
-    private final PaymentsViewModel.Listener paymentsListener = this::refreshRegistrationStatus;
+    private final PaymentsViewModel.Listener paymentsListener = this::handlePaymentsChanged;
 
     // The button's normal text, remembered so we can restore it after a payment.
     private CharSequence payButtonLabel;
@@ -122,12 +127,19 @@ public class PaymentActivity extends AppCompatActivity {
     // or it keeps running (and billing reads) in the background.
     private ListenerRegistration paymentListener;
 
-    // ONE background thread for all Daraja calls. Network calls on the main thread freeze
-    // the screen (and Android throws NetworkOnMainThreadException), so they all go here.
-    private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor();
+    // Owns the Daraja calls, the patient polling and the outcome writes (see PaymentTracker).
+    // Null when nobody is signed in with a real account.
+    private PaymentTracker tracker;
 
-    // Set to false when the screen closes so the polling loop knows to stop.
-    private volatile boolean screenAlive = true;
+    // The payment this screen started and is waiting on (its result dialog is still owed).
+    private String trackedPaymentId;
+
+    // Payments whose outcome the student has already been told about.
+    private final Set<String> announced = new HashSet<>();
+    private boolean baselineTaken = false;
+
+    // Payments we already asked the tracker to repair, so we ask only once.
+    private final Set<String> repairRequested = new HashSet<>();
 
     /**
      * Every touch on this screen passes through here BEFORE any view sees it. We ask the swipe
@@ -177,7 +189,7 @@ public class PaymentActivity extends AppCompatActivity {
         // returned early (signed out), hence the check.
         if (paymentsViewModel != null) {
             paymentsViewModel.addListener(paymentsListener);
-            refreshRegistrationStatus();   // catch anything that changed while we were away
+            handlePaymentsChanged();   // catch anything that changed while we were away
         }
     }
 
@@ -195,8 +207,9 @@ public class PaymentActivity extends AppCompatActivity {
     // Clean up everything that could outlive the screen.
     @Override
     protected void onDestroy() {
-        screenAlive = false;
-        networkExecutor.shutdownNow();   // also wakes the polling loop if it is sleeping
+        if (tracker != null) {
+            tracker.stop();   // payments stay as they are in Firestore; reopening resumes them
+        }
         stopListeningForResult();
         super.onDestroy();
     }
@@ -235,6 +248,7 @@ public class PaymentActivity extends AppCompatActivity {
         FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
         if (user != null) {
             paymentsViewModel.start(user.getUid());
+            tracker = new PaymentTracker(user.getUid(), trackerListener);
         } else if (SessionUser.isOfflineSession()) {
             // Signed in offline with the saved password: payments live on the server and there is
             // no Firebase user to ask. Leave the data un-started so the chip keeps saying
@@ -391,6 +405,10 @@ public class PaymentActivity extends AppCompatActivity {
         if (!inputsAreComplete()) {
             return;
         }
+        if (hasPromptStillOpen()) {
+            Toast.makeText(this, R.string.toast_payment_already_pending, Toast.LENGTH_LONG).show();
+            return;
+        }
         // A payment is a SENSITIVE operation. It only goes ahead after the server has just
         // confirmed this student (see OnlineOnlyGuard): an offline sign-in, a waiting sign-up, a
         // disabled account or no connection all stop here with a clear message instead.
@@ -400,29 +418,29 @@ public class PaymentActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
     // Daraja STK push (SANDBOX, called straight from the app)
     //
-    //   1. write payments/{id} as 'pending'        (record the INTENT before touching money)
-    //   2. background thread: token -> STK push    (the prompt appears on the phone)
-    //   3. attach the CheckoutRequestID to the document
-    //   4. background thread: ask Daraja every 5s  (our substitute for the callback)
-    //   5. write the final result                  (the listener below shows it to the student)
+    //   1. write payments/{id} as 'pending'      (record the INTENT before touching money)
+    //   2. PaymentTracker, in the background:    token -> STK push -> save the CheckoutRequestID
+    //   3. PaymentTracker keeps ASKING Daraja:   "has the customer answered?"
+    //   4. ONLY when Daraja gives a real answer, ONE Firestore transaction writes the payment's
+    //      final status and, for a success, registers the student
+    //   5. The listeners below show the result, and the status chip flips by itself
     //
-    // Production differs in ONE way: a server owns steps 2-5 and Safaricom's callback replaces
-    // step 4. The document and the listener stay exactly the same.
+    // Nothing in steps 2-3 can write FAILED just because we were slow or offline: a slow or
+    // missing answer simply leaves the payment PENDING.
     //
     // LESSON: OnlineOnlyGuard is a courtesy, not the lock. A modified app can skip any check made
-    // on the phone. For real money, the backend must verify the caller's Firebase ID token, take
-    // the student's uid from that token (never from this screen), and enforce the amount and phone
-    // rules itself.
+    // on the phone. For real money, a backend must hold the secrets, receive Safaricom's callback
+    // and be the only thing allowed to write a payment's result. See the security notes.
     // ------------------------------------------------------------------
 
-    /** Step 1: record the intent, then start the call to Daraja. Runs only AFTER the guard approved. */
+    /** Step 1: record the intent, then hand over to the tracker. Runs only AFTER the guard approved. */
     private void startStkPush() {
         // The guard can call back after a delay, so a double tap may have started one already.
         if (paymentInFlight) {
             return;
         }
         FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
-        if (user == null) {
+        if (user == null || tracker == null) {
             Toast.makeText(this, "Please sign in again.", Toast.LENGTH_LONG).show();
             return;
         }
@@ -451,7 +469,8 @@ public class PaymentActivity extends AppCompatActivity {
         paymentRef.set(payment)
                 .addOnSuccessListener(this, unused -> {
                     listenForResult(paymentRef);
-                    callDaraja(paymentRef, phone, amount, studentNo);
+                    tracker.startPayment(paymentRef.getId(), phone, amount, studentNo,
+                            TRANSACTION_DESC);
                 })
                 .addOnFailureListener(this, e -> {
                     Log.e(TAG, "Could not create payment", e);
@@ -462,117 +481,40 @@ public class PaymentActivity extends AppCompatActivity {
                 });
     }
 
-    /** Steps 2-4: everything that touches the network runs on the background thread. */
-    private void callDaraja(DocumentReference paymentRef, String phone, long amount, String studentNo) {
-        networkExecutor.execute(() -> {
-            String checkoutRequestId;
-            String token;
-            try {
-                token = DarajaClient.getAccessToken();
-                DarajaClient.StkPushResult push =
-                        DarajaClient.stkPush(token, phone, amount, studentNo, TRANSACTION_DESC);
-                checkoutRequestId = push.checkoutRequestId;
-
-                // Back on the main thread for anything that touches the screen or Firestore.
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        return;
-                    }
-                    attachDarajaIds(paymentRef, push);
-                    // The same words the bell shows (R.string.toast_check_phone).
-                    Toast.makeText(this, R.string.toast_check_phone, Toast.LENGTH_LONG).show();
-                });
-            } catch (Exception e) {
-                // Covers: no network, bad keys, Daraja refusing the request, unreadable answer.
-                Log.e(TAG, "STK push failed", e);
-                String reason = e.getMessage() != null ? e.getMessage() : "Could not reach M-PESA.";
-                runOnUiThread(() -> recordResult(paymentRef, PaymentRecord.STATUS_FAILED,
-                        RESULT_COULD_NOT_START, reason));
+    /** What the tracker tells us (always on the main thread). */
+    private final PaymentTracker.Listener trackerListener = new PaymentTracker.Listener() {
+        @Override
+        public void onRequestSent(String paymentId) {
+            if (isFinishing() || isDestroyed()) {
                 return;
             }
+            // The same words the bell shows (R.string.toast_check_phone).
+            Toast.makeText(PaymentActivity.this, R.string.toast_check_phone, Toast.LENGTH_LONG).show();
+        }
 
-            pollForResult(paymentRef, token, checkoutRequestId);
-        });
-    }
-
-    /** Step 3: remember which Daraja transaction this document belongs to. */
-    private void attachDarajaIds(DocumentReference paymentRef, DarajaClient.StkPushResult push) {
-        paymentRef.update(
-                        "checkoutRequestId", push.checkoutRequestId,
-                        "merchantRequestId", push.merchantRequestId)
-                .addOnFailureListener(this, e ->
-                        Log.e(TAG, "Could not save the Daraja ids", e));
-    }
-
-    /**
-     * Step 4: runs on the BACKGROUND thread. Asks Daraja how it went until the customer has
-     * answered or we run out of patience. This loop is what the callback would replace.
-     */
-    private void pollForResult(DocumentReference paymentRef, String token, String checkoutRequestId) {
-        long deadline = System.currentTimeMillis() + POLL_TIMEOUT_MS;
-
-        while (screenAlive && System.currentTimeMillis() < deadline) {
-            try {
-                Thread.sleep(POLL_INTERVAL_MS);
-            } catch (InterruptedException e) {
-                // The screen closed (shutdownNow). Stop quietly.
-                Thread.currentThread().interrupt();
+        @Override
+        public void onWatchEnded(String paymentId) {
+            // Our patience for this screen ran out. The payment is STILL PENDING, so we say so,
+            // free the button, and leave the result listener running in case it resolves.
+            if (isFinishing() || isDestroyed() || !paymentId.equals(trackedPaymentId)) {
                 return;
             }
+            setPaymentInFlight(false);
+            Toast.makeText(PaymentActivity.this, R.string.toast_still_pending, Toast.LENGTH_LONG).show();
+        }
 
-            try {
-                DarajaClient.StkQueryResult answer = DarajaClient.stkQuery(token, checkoutRequestId);
-                if (!answer.stillProcessing) {
-                    int code = answer.resultCode;
-                    String desc = answer.resultDesc;
-                    runOnUiThread(() -> recordResult(paymentRef, statusForCode(code), code, desc));
-                    return;
-                }
-            } catch (Exception e) {
-                // One failed check (a blip in the network) is not the end: try again next round.
-                Log.w(TAG, "Status check failed, will retry", e);
+        @Override
+        public void onCouldNotSaveOutcome(String paymentId) {
+            if (isFinishing() || isDestroyed()) {
+                return;
             }
+            stopListeningForResult();
+            setPaymentInFlight(false);
+            Toast.makeText(PaymentActivity.this,
+                    "Could not save the result. Check your connection and try again.",
+                    Toast.LENGTH_LONG).show();
         }
-
-        if (screenAlive) {
-            runOnUiThread(() -> recordResult(paymentRef, PaymentRecord.STATUS_FAILED, RESULT_TIMEOUT,
-                    "No response from the phone in time."));
-        }
-        // If the screen closed, the document stays 'pending'. A server callback fixes that
-        // properly, because it keeps listening even when the app is closed.
-    }
-
-    /** Daraja's number to our status word. */
-    private String statusForCode(int resultCode) {
-        if (resultCode == RESULT_SUCCESS) {
-            return PaymentRecord.STATUS_SUCCESS;
-        }
-        if (resultCode == RESULT_CANCELLED_BY_USER) {
-            return PaymentRecord.STATUS_CANCELLED;
-        }
-        return PaymentRecord.STATUS_FAILED;   // 1 (insufficient balance), 1037 (timeout), anything else
-    }
-
-    /** Step 5: write the final result. The listener below reacts when the server accepts it. */
-    private void recordResult(DocumentReference paymentRef, String status, int resultCode,
-                              String resultDesc) {
-        Map<String, Object> result = new HashMap<>();
-        result.put("status", status);
-        result.put("resultCode", resultCode);
-        result.put("resultDesc", resultDesc);
-        result.put("updatedAt", FieldValue.serverTimestamp());
-        // No receipt here: the Query endpoint does not return one. A callback would.
-
-        paymentRef.update(result)
-                .addOnFailureListener(this, e -> {
-                    Log.e(TAG, "Could not record the result", e);
-                    stopListeningForResult();
-                    setPaymentInFlight(false);
-                    Toast.makeText(this,
-                            "Could not save the result. Is settings/payments set to 'sandbox'?",
-                            Toast.LENGTH_LONG).show();
-                });
-    }
+    };
 
     /**
      * Watches the payment document. Firestore calls us every time it changes.
@@ -580,6 +522,7 @@ public class PaymentActivity extends AppCompatActivity {
      */
     private void listenForResult(DocumentReference paymentRef) {
         stopListeningForResult();   // never keep two listeners running
+        trackedPaymentId = paymentRef.getId();
 
         // Passing "this" ties the listener to the screen's lifecycle as a safety net.
         paymentListener = paymentRef.addSnapshotListener(this, (snapshot, error) -> {
@@ -597,7 +540,7 @@ public class PaymentActivity extends AppCompatActivity {
                 return;
             }
             if (PaymentRecord.STATUS_PENDING.equals(snapshot.getString("status"))) {
-                return;
+                return;   // pending (including "delayed") is never announced as a result
             }
             // A final status has arrived: stop listening, free the button, tell the student.
             stopListeningForResult();
@@ -607,29 +550,23 @@ public class PaymentActivity extends AppCompatActivity {
     }
 
     /**
-     * Tells the student how it went. The words come from strings.xml, the same strings the bell
-     * uses, so a result and its notification can never disagree.
+     * Tells the student how it went. The words come from strings.xml via PaymentFormat, the same
+     * source the bell uses, so a result and its notification can never disagree.
      */
-    private void showResult(DocumentSnapshot payment) {
-        String status = payment.getString("status");
-        String description = payment.getString("resultDesc");
-        Long amount = payment.getLong("amount");
+    private void showResult(DocumentSnapshot snapshot) {
+        PaymentRecord payment = PaymentRecord.from(snapshot);
+        announced.add(payment.id);   // so the "late result" toast does not repeat this one
 
         String title;
         String message;
-        if (PaymentRecord.STATUS_SUCCESS.equals(status)) {
+        if (payment.isSuccess()) {
             title = getString(R.string.payment_success_title);
-            message = getString(R.string.payment_success_message,
-                    PaymentFormat.money(amount == null ? 0 : amount))
+            message = getString(R.string.payment_success_message, PaymentFormat.money(payment.amount))
                     + "\n" + getString(R.string.payment_sandbox_note);
             editAmount.setText("");   // ready for the next payment
-        } else if (PaymentRecord.STATUS_CANCELLED.equals(status)) {
-            title = getString(R.string.payment_cancelled_title);
-            message = getString(R.string.payment_cancelled_message);
         } else {
-            title = getString(R.string.payment_failed_title);
-            message = description != null && !description.isEmpty()
-                    ? description : getString(R.string.payment_failed_default);
+            title = PaymentFormat.problemTitle(this, payment);
+            message = PaymentFormat.problemMessage(this, payment);
         }
 
         if (isFinishing() || isDestroyed()) {
@@ -640,9 +577,112 @@ public class PaymentActivity extends AppCompatActivity {
                 .setMessage(message)
                 .setPositiveButton(android.R.string.ok, null)
                 .show();
+        // The student's registration was already written in the SAME transaction as the success
+        // (PaymentTracker.applyOutcome). Nothing more to do here.
+    }
 
-        // TODO (production): the SERVER, not the app, must update feeAccounts and the student's
-        //       registrationStatus AFTER Safaricom's callback reports ResultCode 0.
+    // ------------------------------------------------------------------
+    // Reacting to live changes in the payments and the profile
+    // ------------------------------------------------------------------
+
+    /** True if an earlier payment is still pending and young enough that its prompt may be open. */
+    private boolean hasPromptStillOpen() {
+        if (paymentsViewModel == null) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        for (PaymentRecord payment : paymentsViewModel.getPayments()) {
+            if (payment.isPending() && now - payment.createdAt.getTime() <= PROMPT_STILL_OPEN_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Runs on EVERY change to the student's payments or profile. */
+    private void handlePaymentsChanged() {
+        refreshRegistrationStatus();
+        announceLateResults();
+        resumePendingPayments();
+        repairRegistrationIfNeeded();
+    }
+
+    /**
+     * A payment can finish when this screen did not start it (the app was closed, or the answer
+     * arrived after our patience ran out). The student must still hear about it, once.
+     */
+    private void announceLateResults() {
+        if (paymentsViewModel == null || !paymentsViewModel.isLoaded()) {
+            return;
+        }
+        // The first time we look, everything already finished is "old news": remember it silently.
+        boolean firstLook = !baselineTaken;
+        baselineTaken = true;
+        long now = System.currentTimeMillis();
+
+        for (PaymentRecord payment : paymentsViewModel.getPayments()) {
+            if (payment.isPending() || payment.isTimeout()) {
+                continue;   // not final yet (a timeout may still become a late success)
+            }
+            if (payment.id.equals(trackedPaymentId)) {
+                continue;   // its own listener will show the proper result dialog
+            }
+            if (!announced.add(payment.id) || firstLook) {
+                continue;
+            }
+            boolean recent = now - payment.createdAt.getTime() <= LATE_FAILURE_TOAST_MS;
+            if (!payment.isSuccess() && !recent) {
+                continue;   // an old payment settling quietly in the background: the bell has it
+            }
+            String text = payment.isSuccess()
+                    ? getString(R.string.payment_success_title) + ": "
+                    + getString(R.string.payment_success_message, PaymentFormat.money(payment.amount))
+                    : PaymentFormat.problemTitle(this, payment) + ": "
+                    + PaymentFormat.problemMessage(this, payment);
+            Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /**
+     * REQUIREMENT "app closed during payment": a payment that is still pending in Firestore gets
+     * its polling restarted from the saved CheckoutRequestID, so reopening the app finds the
+     * real, up-to-date outcome (and the chip flips if it succeeded).
+     */
+    private void resumePendingPayments() {
+        if (tracker == null || paymentsViewModel == null || !paymentsViewModel.isLoaded()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (PaymentRecord payment : paymentsViewModel.getPayments()) {
+            if (!payment.isPending() && !payment.isTimeout()) {
+                continue;
+            }
+            long age = now - payment.createdAt.getTime();
+            if (age > (payment.isPending() ? RESUME_PENDING_MS : RESUME_TIMEOUT_MS)) {
+                continue;
+            }
+            if (payment.hasCheckoutRequestId()) {
+                tracker.track(payment.id, payment.checkoutRequestId);
+            } else if (payment.isPending() && age > AWAITING_GRACE_MS) {
+                tracker.giveUpAwaiting(payment.id);   // recorded as "not completed", never "failed"
+            }
+        }
+    }
+
+    /**
+     * Old data fix: a payment is confirmed SUCCESS in Firestore but the profile never got
+     * registrationStatus = "registered" (the old code never wrote it). Repairs it once.
+     */
+    private void repairRegistrationIfNeeded() {
+        if (tracker == null || paymentsViewModel == null
+                || !paymentsViewModel.isProfileKnown()
+                || paymentsViewModel.isProfileMarkedRegistered()) {
+            return;
+        }
+        PaymentRecord first = paymentsViewModel.getFirstSuccess();
+        if (first != null && repairRequested.add(first.id)) {
+            tracker.ensureRegistered(first.id);
+        }
     }
 
     private void stopListeningForResult() {
@@ -650,6 +690,7 @@ public class PaymentActivity extends AppCompatActivity {
             paymentListener.remove();
             paymentListener = null;
         }
+        trackedPaymentId = null;
     }
 
     /** Locks the button and changes its text while we wait; restores it afterwards. */

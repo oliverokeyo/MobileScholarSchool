@@ -39,13 +39,16 @@ public class PaymentsViewModel extends ViewModel {
     private final List<Listener> listeners = new ArrayList<>();
 
     private ListenerRegistration paymentsRegistration;
+    private ListenerRegistration profileRegistration;   // NEW: live, replaces the one-off read
     private boolean started = false;
     // NEW (account isolation): WHICH student this data belongs to (null = a waiting sign-up).
     private String activeUid;
     private boolean paymentsLoaded = false;
 
-    // From users/{uid}
+    // From users/{uid} (kept live by a snapshot listener)
     private boolean profileSaysRegistered = false;
+    private boolean profileLoaded = false;     // NEW: true once we have really heard from the profile
+    private Date profileRegisteredAt;          // NEW: users/{uid}.registeredAt
     private String fullName;
     private String registrationNo;
 
@@ -106,18 +109,31 @@ public class PaymentsViewModel extends ViewModel {
                     notifyChanged();
                 });
 
-        // One read: name, registration number, and the profile's own registration flag.
-        db.collection("users").document(uid).get()
-                .addOnSuccessListener(doc -> {
+        // CHANGED: a LIVE listener on the profile instead of one get(). This is the line that makes
+        // the Registered/Unregistered chip flip by itself: the moment PaymentTracker writes
+        // registrationStatus = "registered", Firestore pushes the new document to us.
+        profileRegistration = db.collection("users").document(uid)
+                .addSnapshotListener((doc, error) -> {
                     if (!uid.equals(activeUid)) {
-                        return;   // NEW: same protection for the one-off profile read
+                        return;   // a late answer for a student who is no longer active
+                    }
+                    if (error != null) {
+                        Log.e(TAG, "Profile listener failed", error);
+                        return;
+                    }
+                    if (doc == null) {
+                        return;
                     }
                     fullName = doc.getString("fullName");
                     registrationNo = doc.getString("registrationNo");
-                    profileSaysRegistered = "registered".equalsIgnoreCase(doc.getString("registrationStatus"));
+                    profileSaysRegistered =
+                            "registered".equalsIgnoreCase(doc.getString("registrationStatus"));
+                    profileRegisteredAt = doc.getDate("registeredAt",
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE);
+                    // Offline and never cached: "missing" does not mean "unregistered".
+                    profileLoaded = !(doc.getMetadata().isFromCache() && !doc.exists());
                     notifyChanged();
-                })
-                .addOnFailureListener(e -> Log.e(TAG, "Could not load the profile", e));
+                });
     }
 
     /** For a provisional (not yet created) account: there is no server data, so nothing to wait for. */
@@ -131,6 +147,7 @@ public class PaymentsViewModel extends ViewModel {
         started = true;
         activeUid = null;
         paymentsLoaded = true;
+        profileLoaded = true;
         notifyChanged();
     }
 
@@ -140,8 +157,14 @@ public class PaymentsViewModel extends ViewModel {
             paymentsRegistration.remove();
             paymentsRegistration = null;
         }
+        if (profileRegistration != null) {
+            profileRegistration.remove();
+            profileRegistration = null;
+        }
         payments.clear();
         paymentsLoaded = false;
+        profileLoaded = false;
+        profileRegisteredAt = null;
         profileSaysRegistered = false;
         fullName = null;
         registrationNo = null;
@@ -155,6 +178,10 @@ public class PaymentsViewModel extends ViewModel {
         if (paymentsRegistration != null) {
             paymentsRegistration.remove();
             paymentsRegistration = null;
+        }
+        if (profileRegistration != null) {
+            profileRegistration.remove();
+            profileRegistration = null;
         }
         listeners.clear();
     }
@@ -195,8 +222,9 @@ public class PaymentsViewModel extends ViewModel {
     }
 
     /**
-     * Registered = the profile says so (set by the server side one day) OR at least one payment
-     * has been CONFIRMED successful by the server.
+     * Registered = the profile says so (PaymentTracker writes it, together with the payment's
+     * success, in one transaction) OR at least one payment is CONFIRMED successful in Firestore.
+     * A payment that is only pending, timed out, failed or cancelled never counts.
      */
     public boolean isRegistered() {
         return profileSaysRegistered || getSuccessCount() > 0;
@@ -204,7 +232,19 @@ public class PaymentsViewModel extends ViewModel {
 
     /** True once we can honestly say Registered or Unregistered (never guess from missing data). */
     public boolean isRegistrationKnown() {
-        return isRegistered() || paymentsLoaded;
+        // CHANGED: we also wait for the profile, so the chip never flashes "Unregistered" for a
+        // student whose profile is about to say "registered".
+        return isRegistered() || (paymentsLoaded && profileLoaded);
+    }
+
+    /** True once we have really heard from users/{uid}. */
+    public boolean isProfileKnown() {
+        return profileLoaded;
+    }
+
+    /** What the PROFILE document itself says (used to detect a profile that needs repairing). */
+    public boolean isProfileMarkedRegistered() {
+        return profileSaysRegistered;
     }
 
     public int getSuccessCount() {
@@ -242,6 +282,9 @@ public class PaymentsViewModel extends ViewModel {
 
     /** When the student became registered, or null if we don't know. */
     public Date getRegisteredDate() {
+        if (profileRegisteredAt != null) {
+            return profileRegisteredAt;   // the profile's own record is the best answer
+        }
         PaymentRecord first = getFirstSuccess();
         return first == null ? null : first.eventDate();
     }

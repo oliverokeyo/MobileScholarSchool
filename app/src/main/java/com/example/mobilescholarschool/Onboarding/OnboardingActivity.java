@@ -24,8 +24,8 @@ import java.util.List;
 public class OnboardingActivity extends AppCompatActivity {
 
     private ViewPager2 viewPager;
-    // CHANGED: btnNext is gone. Pages are changed by swiping, and the dots show
-    // where you are.
+    // There is no Next button. Pages are changed by swiping, and the page
+    // indicator shows where you are.
     private MaterialButton btnSkip;
     private View authButtons; // the row holding Sign In + Sign Up (last page only)
     private int pageCount;
@@ -117,7 +117,7 @@ public class OnboardingActivity extends AppCompatActivity {
     /**
      * Pages before the last: Skip only (swipe to continue).
      * Last page: Sign In + Sign Up buttons appear, and Skip is hidden.
-     *
+     * <p>
      * The buttons use INVISIBLE rather than GONE on purpose: an invisible view
      * still takes up its space, so the page indicator stays put instead of
      * jumping on the last page.
