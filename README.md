@@ -788,5 +788,5 @@ Guidelines:
 
 ## 16. License and Acknowledgements
 
-- **License:** none found in the supplied files. _Requires confirmation; add a `LICENSE` file before publishing._
+- **License:** none so far required
 - **Built with:** Android Jetpack (AppCompat, ConstraintLayout, WorkManager, DynamicAnimation, Security-Crypto, ViewPager2, RecyclerView), Material Components, Firebase (Authentication, Cloud Firestore), Safaricom Daraja API.
