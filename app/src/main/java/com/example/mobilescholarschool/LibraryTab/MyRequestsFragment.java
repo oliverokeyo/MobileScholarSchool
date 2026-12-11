@@ -2,9 +2,7 @@ package com.example.mobilescholarschool.LibraryTab;
 
 import android.os.Bundle;
 import android.util.Log;
-import android.view.ViewGroup;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -73,7 +71,10 @@ public class MyRequestsFragment extends ListScreenFragment {
     private static final int COLOR_UNKNOWN = 0xFF9E9E9E;
 
     private TabLayout tabs;
-    private LinearLayout list;
+    // FIXED (field shadowing): there used to be a second "private LinearLayout list;" here.
+    // It hid the parent's real `list` (ListScreenFragment.list), stayed null forever, and made
+    // onSnapshot(), loadLocalRows() and render() return early, so approved / rejected / pending
+    // changes were received but never drawn. The name `list` now means the parent's field.
     private int selectedTab = 0;
 
     // CHANGED: what is on screen = requests the SERVER has + requests saved only on this PHONE
@@ -153,6 +154,13 @@ public class MyRequestsFragment extends ListScreenFragment {
     public void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putInt(STATE_TAB, selectedTab);
+    }
+
+    @Override
+    public void onDestroyView() {
+        // The parent clears `list` and `header`; we clear our own view reference too.
+        tabs = null;
+        super.onDestroyView();
     }
 
     // ================================================================ live data
