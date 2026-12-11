@@ -71,7 +71,10 @@ public class BorrowedBooksFragment extends ListScreenFragment {
     private static final int COLOR_RETURNED = 0xFF9E9E9E;
 
     private TabLayout tabs;
-    private LinearLayout list;
+    // FIXED (field shadowing): there used to be a second "private LinearLayout list;" here.
+    // It hid the parent's real `list` (ListScreenFragment.list), stayed null forever, and made
+    // onSnapshot() and render() return early, so nothing was ever drawn or updated.
+    // Now the name `list` means the parent's field, which onCreateView() fills in.
     private int selectedTab = 0;
 
     private final List<LoanRow> loans = new ArrayList<>();
@@ -153,6 +156,14 @@ public class BorrowedBooksFragment extends ListScreenFragment {
         outState.putInt(STATE_TAB, selectedTab);
     }
 
+    @Override
+    public void onDestroyView() {
+        // The parent clears `list` and `header`; we clear our own view reference too, so we
+        // never touch a TabLayout that belongs to a destroyed view.
+        tabs = null;
+        super.onDestroyView();
+    }
+
     // ================================================================ live data
 
     @Override
@@ -195,7 +206,7 @@ public class BorrowedBooksFragment extends ListScreenFragment {
 
     private void onSnapshot(@Nullable QuerySnapshot snap, @Nullable Exception error) {
         if (!isAdded() || list == null) {
-            return;   // the dialog closed while we waited
+            return;   // the screen closed while we waited
         }
 
         if (error != null || snap == null) {
